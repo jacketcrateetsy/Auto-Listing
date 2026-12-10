@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "Multi-Store AI Listing Agent",
+  "short_name": "AI Listing",
+  "description": "Modular multi-marketplace AI product listing automation platform supporting Daraz Pakistan, Shopify, WooCommerce, and custom marketplace APIs.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#2563EB",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

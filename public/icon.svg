@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+    <linearGradient id="sparkle" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <path d="M160 180H352V400C352 417.673 337.673 432 320 432H192C174.327 432 160 417.673 160 400V180Z" fill="#FFFFFF" fill-opacity="0.15" />
+  <path d="M184 180V140C184 106.863 210.863 80 244 80H268C301.137 80 328 106.863 328 140V180" stroke="#FFFFFF" stroke-width="28" stroke-linecap="round" fill="none" />
+  <path d="M210 240H302" stroke="#FFFFFF" stroke-width="20" stroke-linecap="round" />
+  <path d="M210 300H302" stroke="#FFFFFF" stroke-width="20" stroke-linecap="round" />
+  <path d="M370 120C370 142.091 352.091 160 330 160C352.091 160 370 177.909 370 200C370 177.909 387.909 160 410 160C387.909 160 370 142.091 370 120Z" fill="url(#sparkle)" />
+</svg>
