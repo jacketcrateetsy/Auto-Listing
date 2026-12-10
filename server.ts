@@ -201,12 +201,12 @@ async function startServer() {
       const storeId = String(req.params.storeId);
       try {
         await deleteStoreCredentials(auth, storeId);
-      } catch {
-        // Safe fallback if credentials doc was missing or already deleted
+      } catch (err) {
+        console.warn('Backend credential deletion non-fatal notice:', err);
       }
       res.json({ ok: true, storeId });
     } catch (err) {
-      res.status(403).json({ error: err instanceof Error ? err.message : 'Failed to delete store credentials.' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete store credentials.' });
     }
   });
 

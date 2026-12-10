@@ -12,7 +12,10 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        request.auth.token.firebase.sign_in_provider == 'google.com'
+      );
     }
 
     function isValidId(id) {
@@ -172,7 +175,7 @@ service cloud.firestore {
             ])
           )
         );
-      allow delete: if isValidId(storeId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow delete: if isValidId(storeId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
     }
 
     // 4. Encrypted Credentials (AES-256-GCM ciphertext only; encrypted/decrypted exclusively on backend)
@@ -225,7 +228,7 @@ service cloud.firestore {
           'algorithm', 'keyVersion', 'iv', 'authTag', 'ciphertext',
           'hasAppSecret', 'hasAccessToken', 'hasRefreshToken', 'secretFingerprint', 'updatedAt'
         ]);
-      allow delete: if isValidId(storeId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow delete: if isValidId(storeId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
     }
 
     // 5. Universal Products

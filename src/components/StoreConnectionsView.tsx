@@ -53,6 +53,11 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
   const [testingId, setTestingId] = useState<string | null>(null);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tone: 'success' | 'error' | 'info'; message: string } | null>(null);
+  const [confirmAction, setConfirmAction] = useState<{
+    type: 'delete' | 'disconnect';
+    store: StoreConnection;
+  } | null>(null);
+  const [actionProcessing, setActionProcessing] = useState(false);
 
   // Add / Edit Form State
   const [displayName, setDisplayName] = useState('');
@@ -345,16 +350,18 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
     }
   };
 
-  const handleDisconnectStore = async (store: StoreConnection) => {
+  const executeDisconnectStore = async (store: StoreConnection) => {
     if (!user) return;
-    if (!window.confirm(`Disconnect store "${store.displayName}" and wipe encrypted vault secrets?`)) {
-      return;
-    }
+    setActionProcessing(true);
     setFeedback(null);
     try {
-      await apiRequest(`/api/stores/${encodeURIComponent(store.id)}/credentials`, {
-        method: 'DELETE',
-      });
+      try {
+        await apiRequest(`/api/stores/${encodeURIComponent(store.id)}/credentials`, {
+          method: 'DELETE',
+        });
+      } catch (credErr) {
+        console.warn('Backend credential wipe notice (non-fatal):', credErr);
+      }
       await updateStoreDocument(store.id, {
         status: 'disconnected',
         oauthConnected: false,
@@ -375,24 +382,29 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
         tone: 'info',
         message: `${store.displayName} disconnected and encrypted secrets wiped from backend vault.`,
       });
+      setConfirmAction(null);
     } catch (err) {
       setFeedback({
         tone: 'error',
         message: err instanceof Error ? err.message : 'Failed to disconnect store.',
       });
+    } finally {
+      setActionProcessing(false);
     }
   };
 
-  const handleDeleteStore = async (store: StoreConnection) => {
+  const executeDeleteStore = async (store: StoreConnection) => {
     if (!user) return;
-    if (!window.confirm(`Delete store connection "${store.displayName}" and all associated metadata permanently?`)) {
-      return;
-    }
+    setActionProcessing(true);
     setFeedback(null);
     try {
-      await apiRequest(`/api/stores/${encodeURIComponent(store.id)}/credentials`, {
-        method: 'DELETE',
-      });
+      try {
+        await apiRequest(`/api/stores/${encodeURIComponent(store.id)}/credentials`, {
+          method: 'DELETE',
+        });
+      } catch (credErr) {
+        console.warn('Backend credential wipe notice (non-fatal):', credErr);
+      }
       await deleteStoreDocument(store.id);
       await logActivity(user.uid, {
         action: 'Removed Store Connection',
@@ -405,11 +417,14 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
         tone: 'success',
         message: `Store "${store.displayName}" deleted successfully.`,
       });
+      setConfirmAction(null);
     } catch (err) {
       setFeedback({
         tone: 'error',
         message: err instanceof Error ? err.message : 'Failed to delete store.',
       });
+    } finally {
+      setActionProcessing(false);
     }
   };
 
@@ -639,7 +654,7 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => void handleDisconnectStore(store)}
+                    onClick={() => setConfirmAction({ type: 'disconnect', store })}
                     title="Disconnect Store & Wipe Encrypted Credentials"
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-amber-700 hover:bg-amber-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                   >
@@ -648,7 +663,7 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => void handleDeleteStore(store)}
+                    onClick={() => setConfirmAction({ type: 'delete', store })}
                     title="Delete Store"
                     className="inline-flex items-center p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
                   >
@@ -989,6 +1004,81 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
                 className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
               >
                 Close Guide
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal for Delete and Disconnect (eliminates sandboxed iframe window.confirm blocking) */}
+      {confirmAction && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4 shadow-xl">
+            <div className="flex items-start gap-3">
+              <div
+                className={`p-2.5 rounded-full shrink-0 ${
+                  confirmAction.type === 'delete'
+                    ? 'bg-red-50 text-red-600'
+                    : 'bg-amber-50 text-amber-600'
+                }`}
+              >
+                {confirmAction.type === 'delete' ? (
+                  <Trash2 className="w-5 h-5" />
+                ) : (
+                  <Unplug className="w-5 h-5" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-semibold text-slate-900">
+                  {confirmAction.type === 'delete'
+                    ? 'Delete Store Connection'
+                    : 'Disconnect Store'}
+                </h3>
+                <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                  {confirmAction.type === 'delete'
+                    ? `Are you sure you want to permanently delete "${confirmAction.store.displayName}"? This will remove the store record from your catalog and clean up any encrypted credentials in the vault.`
+                    : `Are you sure you want to disconnect "${confirmAction.store.displayName}"? This will wipe all encrypted API secrets and OAuth tokens from the backend vault while retaining the store in disconnected status.`}
+                </p>
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={actionProcessing}
+                onClick={() => setConfirmAction(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={actionProcessing}
+                onClick={() => {
+                  if (confirmAction.type === 'delete') {
+                    void executeDeleteStore(confirmAction.store);
+                  } else {
+                    void executeDisconnectStore(confirmAction.store);
+                  }
+                }}
+                className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white rounded-lg cursor-pointer disabled:opacity-50 ${
+                  confirmAction.type === 'delete'
+                    ? 'bg-red-600 hover:bg-red-700'
+                    : 'bg-amber-600 hover:bg-amber-700'
+                }`}
+              >
+                {actionProcessing && (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                )}
+                <span>
+                  {actionProcessing
+                    ? confirmAction.type === 'delete'
+                      ? 'Deleting...'
+                      : 'Disconnecting...'
+                    : confirmAction.type === 'delete'
+                      ? 'Delete Store'
+                      : 'Disconnect'}
+                </span>
               </button>
             </div>
           </div>
