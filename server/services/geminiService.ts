@@ -24,6 +24,40 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+async function generateContentWithFallback(
+  ai: GoogleGenAI,
+  requestFactory: (model: string) => Parameters<typeof ai.models.generateContent>[0]
+): Promise<GenerateContentResponse> {
+  const models = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+  let lastError: unknown;
+
+  for (const model of models) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const params = requestFactory(model);
+        return await ai.models.generateContent(params);
+      } catch (err: unknown) {
+        lastError = err;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const status =
+          typeof err === 'object' && err !== null && 'status' in err
+            ? (err as { status: number }).status
+            : 0;
+        console.warn(
+          `Gemini API generateContent failed with model ${model} (attempt ${attempt}/3, status ${status}): ${errMsg}`
+        );
+        if (status === 503 || status === 429) {
+          await new Promise((r) => setTimeout(r, 1000 * attempt));
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
 const UNIVERSAL_CONTENT_PROFILE: AdapterContentProfile = {
   titleMaxLength: 200,
   maxBulletPoints: 6,
@@ -136,8 +170,8 @@ export async function analyzeProductImagesWithGemini(params: {
 
   const parts = [...imageParts, { text: promptText }];
 
-  const response: GenerateContentResponse = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateContentWithFallback(ai, (model) => ({
+    model,
     contents: { parts },
     config: {
       systemInstruction: SYSTEM_INSTRUCTION,
@@ -261,7 +295,7 @@ export async function analyzeProductImagesWithGemini(params: {
         ],
       },
     },
-  });
+  }));
 
   const text = (response.text ?? '{}').trim();
   const parsed = JSON.parse(text) as AiGeneratedProductAnalysis & {
@@ -359,8 +393,8 @@ export async function adaptListingForMarketplaceWithGemini(params: {
     .filter(Boolean)
     .join('\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateContentWithFallback(ai, (model) => ({
+    model,
     contents: prompt,
     config: {
       systemInstruction: SYSTEM_INSTRUCTION,
@@ -383,7 +417,7 @@ export async function adaptListingForMarketplaceWithGemini(params: {
         ],
       },
     },
-  });
+  }));
 
   const parsed = JSON.parse((response.text ?? '{}').trim()) as {
     adaptedTitle?: string;
@@ -442,8 +476,8 @@ export async function enrichBulkProductTextWithGemini(params: {
     .filter(Boolean)
     .join('\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateContentWithFallback(ai, (model) => ({
+    model,
     contents: prompt,
     config: {
       systemInstruction: SYSTEM_INSTRUCTION,
@@ -468,7 +502,7 @@ export async function enrichBulkProductTextWithGemini(params: {
         ],
       },
     },
-  });
+  }));
 
   const parsed = JSON.parse((response.text ?? '{}').trim()) as {
     title: string;

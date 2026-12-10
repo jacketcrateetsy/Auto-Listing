@@ -424,9 +424,7 @@ export function AiProductGeneratorView({
       });
 
       setTitle(result.title);
-      if (!productTitleHint.trim()) {
-        setProductTitleHint(result.title);
-      }
+      setProductTitleHint(result.title);
       setSeoDescription(result.seoDescription);
       setSuggestedCategory(result.suggestedCategory);
       setKeyFeaturesText(result.keyFeatures.join('\n'));
@@ -448,6 +446,12 @@ export function AiProductGeneratorView({
         setAdaptedBulletsText((result.marketplaceAdaptation.adaptedBullets || []).join('\n'));
         setAdaptedTagsText((result.marketplaceAdaptation.adaptedTags || []).join(', '));
       }
+
+      setRightTab('editor');
+      setSavedNotice({
+        message: `AI Analysis Complete! Generated title, description, visible characteristics, and alt text from ${imageUrls.length > 0 ? `${imageUrls.length} image(s)` : 'product details'}. Review and confirm below.`,
+        productId: '',
+      });
 
       await logActivity(user.uid, {
         action: 'Generated AI Product Listing',

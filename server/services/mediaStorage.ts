@@ -38,20 +38,30 @@ export function saveUploadedBase64Image(
   uid: string,
   dataUrl: string
 ): { url: string; mimeType: string; sizeBytes: number } {
-  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl.trim());
-  if (!match) {
+  if (!dataUrl || typeof dataUrl !== 'string') {
+    throw new Error('Invalid image payload.');
+  }
+  const commaIndex = dataUrl.indexOf(',');
+  if (commaIndex === -1) {
     throw new Error('Invalid image payload. Expected a base64 image data URL.');
   }
 
-  const mimeType = match[1].toLowerCase();
+  const header = dataUrl.slice(0, commaIndex).trim();
+  const rawBase64 = dataUrl.slice(commaIndex + 1).replace(/\s+/g, '');
+  const mimeMatch = /^data:(image\/[a-zA-Z0-9.+-]+);base64$/i.exec(header);
+  if (!mimeMatch) {
+    throw new Error('Invalid image header. Expected data:image/*;base64,...');
+  }
+
+  const mimeType = mimeMatch[1].toLowerCase();
   const ext = ALLOWED_MIME_TO_EXT[mimeType];
   if (!ext) {
     throw new Error(`Unsupported image format: ${mimeType}. Allowed: JPEG, PNG, WebP, GIF.`);
   }
 
-  const buffer = Buffer.from(match[2], 'base64');
-  if (buffer.length === 0 || buffer.length > 6 * 1024 * 1024) {
-    throw new Error('Image size must be between 1 byte and 6 MB.');
+  const buffer = Buffer.from(rawBase64, 'base64');
+  if (buffer.length === 0 || buffer.length > 12 * 1024 * 1024) {
+    throw new Error('Image size must be between 1 byte and 12 MB.');
   }
 
   const userDir = ensureUserUploadDir(uid);
@@ -90,23 +100,44 @@ export function readMediaReferenceForAi(
   imageRef: string,
   uid: string
 ): { mimeType: string; data: string } | null {
-  if (imageRef.startsWith('data:image/')) {
-    const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(imageRef.trim());
-    if (!match) return null;
-    return { mimeType: match[1].toLowerCase(), data: match[2] };
+  if (!imageRef || typeof imageRef !== 'string') return null;
+  const trimmed = imageRef.trim();
+
+  // 1. Base64 Data URL
+  if (trimmed.startsWith('data:image/')) {
+    const commaIndex = trimmed.indexOf(',');
+    if (commaIndex > 0) {
+      const header = trimmed.slice(0, commaIndex).trim();
+      const rawBase64 = trimmed.slice(commaIndex + 1).replace(/\s+/g, '');
+      const mimeMatch = /^data:(image\/[a-zA-Z0-9.+-]+);base64$/i.exec(header);
+      if (mimeMatch && rawBase64.length > 0) {
+        return { mimeType: mimeMatch[1].toLowerCase(), data: rawBase64 };
+      }
+    }
+    return null;
   }
 
-  const prefix = `/api/media/${encodeURIComponent(uid)}/`;
-  if (imageRef.startsWith(prefix)) {
+  // 2. Local media path: /api/media/:uid/:filename
+  const mediaMatch = /^\/api\/media\/([^/]+)\/([^/?#]+)/.exec(trimmed);
+  if (mediaMatch) {
+    let fileUid = '';
     let filename = '';
     try {
-      filename = decodeURIComponent(imageRef.slice(prefix.length));
+      fileUid = decodeURIComponent(mediaMatch[1]);
+      filename = decodeURIComponent(mediaMatch[2]);
     } catch {
       return null;
     }
-    const { filePath, mimeType } = resolveMediaFilePath(uid, filename);
-    const buffer = fs.readFileSync(filePath);
-    return { mimeType, data: buffer.toString('base64') };
+
+    try {
+      const { filePath, mimeType } = resolveMediaFilePath(fileUid, filename);
+      if (fs.existsSync(filePath)) {
+        const buffer = fs.readFileSync(filePath);
+        return { mimeType, data: buffer.toString('base64') };
+      }
+    } catch (err) {
+      console.warn('Could not read local media file for AI:', err);
+    }
   }
 
   return null;

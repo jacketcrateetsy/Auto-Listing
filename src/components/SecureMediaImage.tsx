@@ -10,7 +10,9 @@ interface SecureMediaImageProps {
 
 export function SecureMediaImage({ src, alt, className }: SecureMediaImageProps) {
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(() => {
-    if (src.startsWith('https://')) return src;
+    if (src.startsWith('https://') || src.startsWith('http://') || src.startsWith('data:image/')) {
+      return src;
+    }
     return null;
   });
 
@@ -20,7 +22,7 @@ export function SecureMediaImage({ src, alt, className }: SecureMediaImageProps)
       return;
     }
 
-    if (src.startsWith('https://')) {
+    if (src.startsWith('https://') || src.startsWith('http://') || src.startsWith('data:image/')) {
       setResolvedSrc(src);
       return;
     }
