@@ -1,0 +1,8 @@
+{
+  "name": "Multi-Store AI Listing Agent",
+  "description": "Modular multi-marketplace AI product listing automation platform supporting Daraz Pakistan, Shopify, WooCommerce, and custom marketplace APIs with encrypted credential management and Gemini multimodal product analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

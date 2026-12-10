@@ -1,0 +1,451 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // 1. User Profiles (Strict Owner-Only PII Isolation)
+    match /users/{userId} {
+      function isValidUserProfile(data) {
+        return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+          && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'createdAt', 'updatedAt'])
+          && isValidId(data.uid)
+          && data.uid == userId
+          && data.uid == request.auth.uid
+          && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+          && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+          && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isValidId(userId) && isSignedIn() && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && request.auth.uid == userId
+        && isValidUserProfile(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && request.auth.uid == userId
+        && isValidUserProfile(request.resource.data)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 2. Application Settings (User-Specific Isolation)
+    match /appSettings/{userId} {
+      function isValidApplicationSettings(data) {
+        return data.keys().hasAll([
+            'ownerId', 'defaultCurrency', 'defaultIntegrationMode',
+            'requireAiConfirmation', 'requirePublishConfirmation',
+            'createdAt', 'updatedAt'
+          ])
+          && data.keys().hasOnly([
+            'ownerId', 'defaultCurrency', 'defaultIntegrationMode',
+            'requireAiConfirmation', 'requirePublishConfirmation',
+            'createdAt', 'updatedAt'
+          ])
+          && isValidId(data.ownerId)
+          && data.ownerId == userId
+          && data.ownerId == request.auth.uid
+          && data.defaultCurrency is string && data.defaultCurrency in ['PKR', 'USD', 'EUR', 'GBP']
+          && data.defaultIntegrationMode is string && data.defaultIntegrationMode in ['demo', 'live']
+          && data.requireAiConfirmation is bool
+          && data.requirePublishConfirmation is bool
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isValidId(userId) && isSignedIn() && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && request.auth.uid == userId
+        && isValidApplicationSettings(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && request.auth.uid == userId
+        && resource.data.ownerId == request.auth.uid
+        && isValidApplicationSettings(request.resource.data)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'defaultCurrency', 'defaultIntegrationMode',
+          'requireAiConfirmation', 'requirePublishConfirmation', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 3. Store Connections (Metadata only; zero secrets)
+    match /stores/{storeId} {
+      function isValidStoreConnection(data) {
+        return data.keys().hasAll([
+            'ownerId', 'displayName', 'marketplaceType', 'apiBaseUrl',
+            'mode', 'status', 'oauthSupported', 'oauthConnected',
+            'hasAppSecret', 'hasAccessToken', 'hasRefreshToken',
+            'createdAt', 'updatedAt'
+          ])
+          && data.keys().hasOnly([
+            'ownerId', 'displayName', 'marketplaceType', 'apiBaseUrl',
+            'appKey', 'accountIdentifier', 'mode', 'status',
+            'oauthSupported', 'oauthConnected',
+            'hasAppSecret', 'hasAccessToken', 'hasRefreshToken',
+            'secretFingerprint', 'lastTestedAt', 'lastTestMessage',
+            'createdAt', 'updatedAt'
+          ])
+          && isValidId(data.ownerId)
+          && data.ownerId == request.auth.uid
+          && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+          && data.marketplaceType is string && data.marketplaceType in ['daraz', 'shopify', 'woocommerce', 'custom']
+          && data.apiBaseUrl is string && data.apiBaseUrl.size() >= 1 && data.apiBaseUrl.size() <= 500
+          && (!('appKey' in data) || (data.appKey is string && data.appKey.size() <= 200))
+          && (!('accountIdentifier' in data) || (data.accountIdentifier is string && data.accountIdentifier.size() <= 200))
+          && data.mode is string && data.mode in ['demo', 'live']
+          && data.status is string && data.status in ['connected', 'disconnected', 'error', 'demo']
+          && data.oauthSupported is bool
+          && data.oauthConnected is bool
+          && data.hasAppSecret is bool
+          && data.hasAccessToken is bool
+          && data.hasRefreshToken is bool
+          && (!('secretFingerprint' in data) || (data.secretFingerprint is string && data.secretFingerprint.size() <= 32))
+          && (!('lastTestedAt' in data) || (data.lastTestedAt is string && data.lastTestedAt.size() <= 64))
+          && (!('lastTestMessage' in data) || (data.lastTestMessage is string && data.lastTestMessage.size() <= 300))
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isValidId(storeId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(storeId)
+        && isVerifiedUser()
+        && isValidStoreConnection(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(storeId)
+        && isVerifiedUser()
+        && resource.data.ownerId == request.auth.uid
+        && isValidStoreConnection(request.resource.data)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'displayName', 'marketplaceType', 'apiBaseUrl', 'appKey', 'accountIdentifier',
+            'mode', 'status', 'oauthSupported', 'oauthConnected',
+            'hasAppSecret', 'hasAccessToken', 'hasRefreshToken', 'secretFingerprint',
+            'lastTestedAt', 'lastTestMessage', 'updatedAt'
+          ])
+          ||
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'lastTestedAt', 'lastTestMessage', 'updatedAt'
+          ])
+          ||
+          (
+            request.resource.data.status == 'disconnected'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'oauthConnected', 'hasAppSecret', 'hasAccessToken', 'hasRefreshToken',
+              'secretFingerprint', 'lastTestMessage', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(storeId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+    }
+
+    // 4. Encrypted Credentials (AES-256-GCM ciphertext only; encrypted/decrypted exclusively on backend)
+    match /encryptedCredentials/{storeId} {
+      function isValidEncryptedCredential(data) {
+        return data.keys().hasAll([
+            'ownerId', 'storeId', 'algorithm', 'keyVersion', 'iv', 'authTag', 'ciphertext',
+            'hasAppSecret', 'hasAccessToken', 'hasRefreshToken', 'createdAt', 'updatedAt'
+          ])
+          && data.keys().hasOnly([
+            'ownerId', 'storeId', 'algorithm', 'keyVersion', 'iv', 'authTag', 'ciphertext',
+            'hasAppSecret', 'hasAccessToken', 'hasRefreshToken', 'secretFingerprint',
+            'createdAt', 'updatedAt'
+          ])
+          && isValidId(data.ownerId)
+          && data.ownerId == request.auth.uid
+          && isValidId(data.storeId)
+          && data.storeId == storeId
+          && data.algorithm is string && data.algorithm == 'aes-256-gcm'
+          && data.keyVersion is int && data.keyVersion >= 1
+          && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 128
+          && data.authTag is string && data.authTag.size() >= 8 && data.authTag.size() <= 128
+          && data.ciphertext is string && data.ciphertext.size() >= 8 && data.ciphertext.size() <= 16384
+          && data.hasAppSecret is bool
+          && data.hasAccessToken is bool
+          && data.hasRefreshToken is bool
+          && (!('secretFingerprint' in data) || (data.secretFingerprint is string && data.secretFingerprint.size() <= 32))
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isValidId(storeId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(storeId)
+        && isVerifiedUser()
+        && isValidEncryptedCredential(request.resource.data)
+        && (!exists(/databases/$(database)/documents/stores/$(storeId))
+          || get(/databases/$(database)/documents/stores/$(storeId)).data.ownerId == request.auth.uid)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(storeId)
+        && isVerifiedUser()
+        && resource.data.ownerId == request.auth.uid
+        && isValidEncryptedCredential(request.resource.data)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.storeId == resource.data.storeId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'algorithm', 'keyVersion', 'iv', 'authTag', 'ciphertext',
+          'hasAppSecret', 'hasAccessToken', 'hasRefreshToken', 'secretFingerprint', 'updatedAt'
+        ]);
+      allow delete: if isValidId(storeId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+    }
+
+    // 5. Universal Products
+    match /products/{productId} {
+      function isValidUniversalProduct(data) {
+        return data.keys().hasAll([
+            'ownerId', 'name', 'description', 'images', 'brand', 'sku',
+            'price', 'currency', 'stockQuantity', 'weight', 'dimensions',
+            'category', 'attributes', 'variants', 'status', 'createdAt', 'updatedAt'
+          ])
+          && data.keys().hasOnly([
+            'ownerId', 'name', 'description', 'images', 'brand', 'sku',
+            'price', 'currency', 'stockQuantity', 'weight', 'dimensions',
+            'category', 'attributes', 'variants', 'aiMetadata', 'status',
+            'createdAt', 'updatedAt'
+          ])
+          && isValidId(data.ownerId)
+          && data.ownerId == request.auth.uid
+          && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+          && data.description is string && data.description.size() <= 10000
+          && data.images is list && data.images.size() <= 10
+          && (data.images.size() == 0 || (data.images[0] is string && data.images[0].size() <= 500))
+          && data.brand is string && data.brand.size() <= 120
+          && data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 80
+          && (data.price is number || data.price is int) && data.price >= 0
+          && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
+          && data.stockQuantity is int && data.stockQuantity >= 0
+          && (data.weight is number || data.weight is int) && data.weight >= 0
+          && data.dimensions is map
+          && data.category is string && data.category.size() <= 200
+          && data.attributes is map
+          && data.variants is list && data.variants.size() <= 30
+          && (data.variants.size() == 0 || data.variants[0] is map)
+          && (!('aiMetadata' in data) || data.aiMetadata is map)
+          && data.status is string && data.status in ['draft', 'ready', 'archived']
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isValidId(productId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(productId)
+        && isVerifiedUser()
+        && isValidUniversalProduct(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(productId)
+        && isVerifiedUser()
+        && resource.data.ownerId == request.auth.uid
+        && isValidUniversalProduct(request.resource.data)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name', 'description', 'images', 'brand', 'sku', 'price', 'currency',
+            'stockQuantity', 'weight', 'dimensions', 'category', 'attributes',
+            'variants', 'aiMetadata', 'status', 'updatedAt'
+          ])
+          ||
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        );
+      allow delete: if isValidId(productId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+    }
+
+    // 6. Marketplace Listings (Requires verified relational ownership of store & product)
+    match /listings/{listingId} {
+      function isValidMarketplaceListing(data) {
+        return data.keys().hasAll([
+            'ownerId', 'productId', 'storeId', 'marketplaceType', 'storeName',
+            'productName', 'productSku', 'mappedCategoryId', 'mappedCategoryName',
+            'mappedAttributes', 'listingTitle', 'listingPrice', 'listingStock',
+            'mode', 'isDemoMock', 'status', 'retryCount', 'userConfirmed',
+            'createdAt', 'updatedAt'
+          ])
+          && data.keys().hasOnly([
+            'ownerId', 'productId', 'storeId', 'marketplaceType', 'storeName',
+            'productName', 'productSku', 'mappedCategoryId', 'mappedCategoryName',
+            'mappedAttributes', 'listingTitle', 'listingPrice', 'listingStock',
+            'mode', 'isDemoMock', 'status', 'externalListingId', 'externalListingUrl',
+            'errorMessage', 'retryCount', 'batchId', 'userConfirmed', 'publishedAt',
+            'createdAt', 'updatedAt'
+          ])
+          && isValidId(data.ownerId)
+          && data.ownerId == request.auth.uid
+          && isValidId(data.productId)
+          && isValidId(data.storeId)
+          && data.marketplaceType is string && data.marketplaceType in ['daraz', 'shopify', 'woocommerce', 'custom']
+          && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120
+          && data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 200
+          && data.productSku is string && data.productSku.size() >= 1 && data.productSku.size() <= 80
+          && data.mappedCategoryId is string && data.mappedCategoryId.size() <= 120
+          && data.mappedCategoryName is string && data.mappedCategoryName.size() <= 200
+          && data.mappedAttributes is map
+          && data.listingTitle is string && data.listingTitle.size() >= 1 && data.listingTitle.size() <= 250
+          && (data.listingPrice is number || data.listingPrice is int) && data.listingPrice >= 0
+          && data.listingStock is int && data.listingStock >= 0
+          && data.mode is string && data.mode in ['demo', 'live']
+          && data.isDemoMock is bool
+          && data.status is string && data.status in ['draft', 'queued', 'publishing', 'published', 'demo_published', 'failed']
+          && (!('externalListingId' in data) || (data.externalListingId is string && data.externalListingId.size() <= 200))
+          && (!('externalListingUrl' in data) || (data.externalListingUrl is string && data.externalListingUrl.size() <= 500))
+          && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 1000))
+          && data.retryCount is int && data.retryCount >= 0
+          && (!('batchId' in data) || (data.batchId is string && data.batchId.size() <= 128))
+          && data.userConfirmed is bool
+          && (!('publishedAt' in data) || (data.publishedAt is string && data.publishedAt.size() <= 64))
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isValidId(listingId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(listingId)
+        && isVerifiedUser()
+        && isValidMarketplaceListing(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && exists(/databases/$(database)/documents/products/$(request.resource.data.productId))
+        && get(/databases/$(database)/documents/products/$(request.resource.data.productId)).data.ownerId == request.auth.uid
+        && exists(/databases/$(database)/documents/stores/$(request.resource.data.storeId))
+        && get(/databases/$(database)/documents/stores/$(request.resource.data.storeId)).data.ownerId == request.auth.uid;
+      allow update: if isValidId(listingId)
+        && isVerifiedUser()
+        && resource.data.ownerId == request.auth.uid
+        && isValidMarketplaceListing(request.resource.data)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.productId == resource.data.productId
+        && request.resource.data.storeId == resource.data.storeId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'mappedCategoryId', 'mappedCategoryName', 'mappedAttributes',
+            'listingTitle', 'listingPrice', 'listingStock', 'userConfirmed', 'updatedAt'
+          ])
+          ||
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'mode', 'isDemoMock', 'externalListingId', 'externalListingUrl',
+            'errorMessage', 'retryCount', 'userConfirmed', 'publishedAt', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(listingId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+    }
+
+    // 7. Bulk Listing Jobs (Terminal state locked)
+    match /bulkJobs/{jobId} {
+      function isValidBulkListingJob(data) {
+        return data.keys().hasAll([
+            'ownerId', 'name', 'totalItems', 'completedItems', 'failedItems',
+            'status', 'targetStoreIds', 'mode', 'failures', 'createdAt', 'updatedAt'
+          ])
+          && data.keys().hasOnly([
+            'ownerId', 'name', 'totalItems', 'completedItems', 'failedItems',
+            'status', 'targetStoreIds', 'mode', 'failures', 'createdAt', 'updatedAt'
+          ])
+          && isValidId(data.ownerId)
+          && data.ownerId == request.auth.uid
+          && data.name is string && data.name.size() >= 1 && data.name.size() <= 150
+          && data.totalItems is int && data.totalItems >= 0
+          && data.completedItems is int && data.completedItems >= 0
+          && data.failedItems is int && data.failedItems >= 0
+          && data.status is string && data.status in ['queued', 'processing', 'completed', 'completed_with_errors', 'failed']
+          && data.targetStoreIds is list && data.targetStoreIds.size() <= 20
+          && (data.targetStoreIds.size() == 0 || (data.targetStoreIds[0] is string && data.targetStoreIds[0].size() <= 128))
+          && data.mode is string && data.mode in ['demo', 'live']
+          && data.failures is list && data.failures.size() <= 50
+          && (data.failures.size() == 0 || data.failures[0] is map)
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isValidId(jobId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(jobId)
+        && isVerifiedUser()
+        && isValidBulkListingJob(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(jobId)
+        && isVerifiedUser()
+        && resource.data.ownerId == request.auth.uid
+        && !(resource.data.status in ['completed', 'failed'])
+        && isValidBulkListingJob(request.resource.data)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'completedItems', 'failedItems', 'status', 'failures', 'updatedAt'
+        ]);
+      allow delete: if isValidId(jobId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+    }
+
+    // 8. Recent Activity Logs (Append-only per user)
+    match /activities/{activityId} {
+      function isValidActivityLog(data) {
+        return data.keys().hasAll([
+            'ownerId', 'action', 'entityType', 'entityName', 'status', 'details', 'createdAt'
+          ])
+          && data.keys().hasOnly([
+            'ownerId', 'action', 'entityType', 'entityName', 'status', 'details', 'createdAt'
+          ])
+          && isValidId(data.ownerId)
+          && data.ownerId == request.auth.uid
+          && data.action is string && data.action.size() >= 1 && data.action.size() <= 120
+          && data.entityType is string && data.entityType in ['store', 'product', 'listing', 'ai', 'bulk', 'credentials']
+          && data.entityName is string && data.entityName.size() >= 1 && data.entityName.size() <= 200
+          && data.status is string && data.status in ['success', 'warning', 'error', 'info', 'demo']
+          && data.details is string && data.details.size() <= 500
+          && data.createdAt is timestamp;
+      }
+
+      allow get: if isValidId(activityId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(activityId)
+        && isVerifiedUser()
+        && isValidActivityLog(request.resource.data)
+        && request.resource.data.createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(activityId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+    }
+  }
+}

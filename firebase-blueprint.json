@@ -1,0 +1,627 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated workspace operator profile with strict owner-only PII isolation.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "ApplicationSettings": {
+      "title": "ApplicationSettings",
+      "description": "Per-user application preferences and workflow configuration.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "defaultCurrency": {
+          "type": "string",
+          "enum": ["PKR", "USD", "EUR", "GBP"]
+        },
+        "defaultIntegrationMode": {
+          "type": "string",
+          "enum": ["demo", "live"]
+        },
+        "requireAiConfirmation": {
+          "type": "boolean"
+        },
+        "requirePublishConfirmation": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "defaultCurrency",
+        "defaultIntegrationMode",
+        "requireAiConfirmation",
+        "requirePublishConfirmation",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StoreConnection": {
+      "title": "StoreConnection",
+      "description": "Non-secret marketplace store metadata. All API secrets and OAuth tokens are encrypted backend-side and stored separately as AES-256-GCM ciphertext.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "marketplaceType": {
+          "type": "string",
+          "enum": ["daraz", "shopify", "woocommerce", "custom"]
+        },
+        "apiBaseUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "appKey": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "accountIdentifier": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["demo", "live"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["connected", "disconnected", "error", "demo"]
+        },
+        "oauthSupported": {
+          "type": "boolean"
+        },
+        "oauthConnected": {
+          "type": "boolean"
+        },
+        "hasAppSecret": {
+          "type": "boolean"
+        },
+        "hasAccessToken": {
+          "type": "boolean"
+        },
+        "hasRefreshToken": {
+          "type": "boolean"
+        },
+        "secretFingerprint": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "lastTestedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lastTestMessage": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "marketplaceType",
+        "apiBaseUrl",
+        "mode",
+        "status",
+        "oauthSupported",
+        "oauthConnected",
+        "hasAppSecret",
+        "hasAccessToken",
+        "hasRefreshToken",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EncryptedCredential": {
+      "title": "EncryptedCredential",
+      "description": "Backend-encrypted AES-256-GCM credential ciphertext stored in Firestore. Contains zero plaintext secrets and is encrypted/decrypted exclusively on the server.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "storeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "algorithm": {
+          "type": "string",
+          "enum": ["aes-256-gcm"]
+        },
+        "keyVersion": {
+          "type": "integer"
+        },
+        "iv": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        },
+        "authTag": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        },
+        "ciphertext": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 16384
+        },
+        "hasAppSecret": {
+          "type": "boolean"
+        },
+        "hasAccessToken": {
+          "type": "boolean"
+        },
+        "hasRefreshToken": {
+          "type": "boolean"
+        },
+        "secretFingerprint": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "storeId",
+        "algorithm",
+        "keyVersion",
+        "iv",
+        "authTag",
+        "ciphertext",
+        "hasAppSecret",
+        "hasAccessToken",
+        "hasRefreshToken",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UniversalProduct": {
+      "title": "UniversalProduct",
+      "description": "Marketplace-independent universal product catalog record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 10000
+        },
+        "images": {
+          "type": "array",
+          "description": "Image URLs or internal media IDs (max 10 items)."
+        },
+        "brand": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "sku": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "price": {
+          "type": "number"
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10
+        },
+        "stockQuantity": {
+          "type": "integer"
+        },
+        "weight": {
+          "type": "number"
+        },
+        "dimensions": {
+          "type": "object"
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "attributes": {
+          "type": "object"
+        },
+        "variants": {
+          "type": "array"
+        },
+        "aiMetadata": {
+          "type": "object"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "ready", "archived"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "description",
+        "images",
+        "brand",
+        "sku",
+        "price",
+        "currency",
+        "stockQuantity",
+        "weight",
+        "dimensions",
+        "category",
+        "attributes",
+        "variants",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MarketplaceListing": {
+      "title": "MarketplaceListing",
+      "description": "Store-targeted product listing with mapped category/attributes, confirmation flag, and publish status.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "productId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "storeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "marketplaceType": {
+          "type": "string",
+          "enum": ["daraz", "shopify", "woocommerce", "custom"]
+        },
+        "storeName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "productName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "productSku": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "mappedCategoryId": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "mappedCategoryName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "mappedAttributes": {
+          "type": "object"
+        },
+        "listingTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250
+        },
+        "listingPrice": {
+          "type": "number"
+        },
+        "listingStock": {
+          "type": "integer"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["demo", "live"]
+        },
+        "isDemoMock": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "queued", "publishing", "published", "demo_published", "failed"]
+        },
+        "externalListingId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "externalListingUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "retryCount": {
+          "type": "integer"
+        },
+        "batchId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "userConfirmed": {
+          "type": "boolean"
+        },
+        "publishedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "productId",
+        "storeId",
+        "marketplaceType",
+        "storeName",
+        "productName",
+        "productSku",
+        "mappedCategoryId",
+        "mappedCategoryName",
+        "mappedAttributes",
+        "listingTitle",
+        "listingPrice",
+        "listingStock",
+        "mode",
+        "isDemoMock",
+        "status",
+        "retryCount",
+        "userConfirmed",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BulkListingJob": {
+      "title": "BulkListingJob",
+      "description": "Batch listing queue and failure report record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "totalItems": {
+          "type": "integer"
+        },
+        "completedItems": {
+          "type": "integer"
+        },
+        "failedItems": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["queued", "processing", "completed", "completed_with_errors", "failed"]
+        },
+        "targetStoreIds": {
+          "type": "array"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["demo", "live"]
+        },
+        "failures": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "totalItems",
+        "completedItems",
+        "failedItems",
+        "status",
+        "targetStoreIds",
+        "mode",
+        "failures",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Operational activity audit item for dashboard feed.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "entityType": {
+          "type": "string",
+          "enum": ["store", "product", "listing", "ai", "bulk", "credentials"]
+        },
+        "entityName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "status": {
+          "type": "string",
+          "enum": ["success", "warning", "error", "info", "demo"]
+        },
+        "details": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "action",
+        "entityType",
+        "entityName",
+        "status",
+        "details",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents isolated per authenticated user."
+    },
+    "/appSettings/{userId}": {
+      "schema": { "$ref": "#/entities/ApplicationSettings" },
+      "description": "Per-user application settings isolated per authenticated user."
+    },
+    "/stores/{storeId}": {
+      "schema": { "$ref": "#/entities/StoreConnection" },
+      "description": "Marketplace store connections owned by authenticated users (metadata only, zero secrets)."
+    },
+    "/encryptedCredentials/{storeId}": {
+      "schema": { "$ref": "#/entities/EncryptedCredential" },
+      "description": "Backend-encrypted AES-256-GCM marketplace credentials stored in Firestore with strict owner isolation."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/UniversalProduct" },
+      "description": "Universal marketplace-independent product catalog items."
+    },
+    "/listings/{listingId}": {
+      "schema": { "$ref": "#/entities/MarketplaceListing" },
+      "description": "Marketplace-specific listings mapped to a store and product."
+    },
+    "/bulkJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/BulkListingJob" },
+      "description": "Bulk listing queue jobs and error summaries."
+    },
+    "/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "User-scoped recent activities feed."
+    }
+  }
+}
