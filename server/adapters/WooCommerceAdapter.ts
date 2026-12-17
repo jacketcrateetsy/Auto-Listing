@@ -179,10 +179,51 @@ export class WooCommerceAdapter implements MarketplaceAdapter {
   }
 
   async uploadImages(ctx: AdapterContext, imageRefs: string[]): Promise<AdapterImageUploadResult> {
+    if (ctx.store.mode === 'demo') {
+      return {
+        ok: true,
+        isDemoMock: true,
+        uploadedUrls: imageRefs,
+      };
+    }
+    const httpsUrls: string[] = [];
+    const localRefs: string[] = [];
+    for (const ref of imageRefs) {
+      if (ref.startsWith('https://')) {
+        httpsUrls.push(ref);
+      } else if (ref.startsWith('/api/media/')) {
+        localRefs.push(ref);
+      }
+    }
+    if (localRefs.length > 0) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        uploadedUrls: [],
+        error:
+          'WooCommerce live adapter requires publicly reachable HTTPS image URLs (private /api/media/ uploads cannot be fetched by WooCommerce).',
+      };
+    }
     return {
       ok: true,
-      isDemoMock: ctx.store.mode === 'demo',
-      uploadedUrls: imageRefs,
+      isDemoMock: false,
+      uploadedUrls: httpsUrls,
+    };
+  }
+
+  private buildWooProductBody(payload: AdapterListingPayload) {
+    const parsedCategoryId = Number(payload.mappedCategoryId);
+    return {
+      name: payload.listingTitle,
+      type: 'simple',
+      regular_price: String(payload.listingPrice),
+      description: payload.product.description,
+      sku: payload.product.sku,
+      manage_stock: true,
+      stock_quantity: payload.listingStock,
+      weight: payload.product.weight ? String(payload.product.weight) : '',
+      categories: Number.isInteger(parsedCategoryId) && parsedCategoryId > 0 ? [{ id: parsedCategoryId }] : [],
+      images: payload.uploadedImageUrls.filter((u) => u.startsWith('https://')).map((src) => ({ src })),
     };
   }
 
@@ -199,21 +240,19 @@ export class WooCommerceAdapter implements MarketplaceAdapter {
       };
     }
 
+    if (!ctx.store.appKey || !ctx.secrets.appSecret) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        status: 'failed',
+        message: 'Live WooCommerce publishing requires Consumer Key and Consumer Secret.',
+      };
+    }
+
     try {
       const baseUrl = await assertSafeExternalUrl(ctx.store.apiBaseUrl);
       const auth = this.authenticate(ctx);
-      const body = {
-        name: payload.listingTitle,
-        type: 'simple',
-        regular_price: String(payload.listingPrice),
-        description: payload.product.description,
-        sku: payload.product.sku,
-        manage_stock: true,
-        stock_quantity: payload.listingStock,
-        weight: String(payload.product.weight || ''),
-        categories: payload.mappedCategoryId ? [{ id: Number(payload.mappedCategoryId) || 0 }] : [],
-        images: payload.uploadedImageUrls.filter((u) => u.startsWith('https://')).map((src) => ({ src })),
-      };
+      const body = this.buildWooProductBody(payload);
 
       const res = await fetch(`${baseUrl.toString().replace(/\/$/, '')}/products`, {
         method: 'POST',
@@ -228,7 +267,7 @@ export class WooCommerceAdapter implements MarketplaceAdapter {
           ok: false,
           isDemoMock: false,
           status: 'failed',
-          message: json.message || `WooCommerce publish failed (HTTP ${res.status}).`,
+          message: json.message || `WooCommerce publish failed (HTTP ${res.status}): missing product id.`,
         };
       }
       return {
@@ -260,7 +299,65 @@ export class WooCommerceAdapter implements MarketplaceAdapter {
         message: 'DEMO MODE SIMULATION: Simulated WooCommerce product update executed locally.',
       };
     }
-    return this.createProduct(ctx, payload);
+    const cleanId = (externalListingId || '').trim();
+    if (!cleanId) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        status: 'failed',
+        message: 'Cannot update WooCommerce product: missing externalListingId. Refusing to create a duplicate.',
+      };
+    }
+    if (!ctx.store.appKey || !ctx.secrets.appSecret) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        status: 'failed',
+        externalListingId: cleanId,
+        message: 'Live WooCommerce update requires Consumer Key and Consumer Secret.',
+      };
+    }
+    try {
+      const baseUrl = await assertSafeExternalUrl(ctx.store.apiBaseUrl);
+      const auth = this.authenticate(ctx);
+      const body = this.buildWooProductBody(payload);
+      const res = await fetch(
+        `${baseUrl.toString().replace(/\/$/, '')}/products/${encodeURIComponent(cleanId)}`,
+        {
+          method: 'PUT',
+          headers: auth.headers,
+          body: JSON.stringify(body),
+          redirect: 'error',
+          signal: AbortSignal.timeout(12000),
+        }
+      );
+      const json = (await res.json().catch(() => ({}))) as { id?: number; permalink?: string; message?: string };
+      if (!res.ok || !json.id) {
+        return {
+          ok: false,
+          isDemoMock: false,
+          status: 'failed',
+          externalListingId: cleanId,
+          message: json.message || `WooCommerce update failed (HTTP ${res.status}): unverified response.`,
+        };
+      }
+      return {
+        ok: true,
+        isDemoMock: false,
+        status: 'published',
+        externalListingId: String(json.id),
+        externalListingUrl: json.permalink || `${baseUrl.origin}/?p=${json.id}`,
+        message: 'Updated existing product in WooCommerce store.',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        status: 'failed',
+        externalListingId: cleanId,
+        message: err instanceof Error ? err.message : 'WooCommerce update request failed.',
+      };
+    }
   }
 
   async fetchListingStatus(ctx: AdapterContext, externalListingId: string): Promise<AdapterListingStatusResult> {
@@ -301,16 +398,26 @@ export class WooCommerceAdapter implements MarketplaceAdapter {
           ok: false,
           isDemoMock: false,
           externalListingId,
-          marketplaceStatus: `HTTP ${res.status}`,
+          marketplaceStatus: 'Unverified',
           message: `WooCommerce status lookup returned HTTP ${res.status}.`,
         };
       }
       const data = (await res.json().catch(() => ({}))) as { status?: string };
+      const statusText = typeof data.status === 'string' ? data.status.trim() : '';
+      if (!statusText) {
+        return {
+          ok: false,
+          isDemoMock: false,
+          externalListingId,
+          marketplaceStatus: 'Unverified',
+          message: 'WooCommerce response did not include a product status.',
+        };
+      }
       return {
         ok: true,
         isDemoMock: false,
         externalListingId,
-        marketplaceStatus: data.status || 'publish',
+        marketplaceStatus: statusText,
         message: 'Fetched live product status from WooCommerce REST API v3.',
       };
     } catch (err) {
@@ -318,7 +425,7 @@ export class WooCommerceAdapter implements MarketplaceAdapter {
         ok: false,
         isDemoMock: false,
         externalListingId,
-        marketplaceStatus: 'Error',
+        marketplaceStatus: 'Unverified',
         message: err instanceof Error ? err.message : 'Failed to fetch live WooCommerce status.',
       };
     }

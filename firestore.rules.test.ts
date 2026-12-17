@@ -1,6 +1,6 @@
 /**
  * Payload-First Security TDD Spec for Firestore Security Rules.
- * Verifies all 12 Dirty Dozen adversarial payloads against firestore.rules.
+ * Verifies all 17 adversarial payloads against firestore.rules.
  */
 export const dirtyDozenPayloads = [
   {
@@ -113,9 +113,61 @@ export const dirtyDozenPayloads = [
   {
     id: 12,
     name: 'Cross-user PII profile read',
-    auth: { uid: 'user_a', token: { email_verified: true } },
+    auth: { uid: 'user_a', token: { email: 'a@example.com', email_verified: true } },
     path: '/users/user_b',
     operation: 'get',
     expected: 'PERMISSION_DENIED',
   },
-];
+  {
+    id: 13,
+    name: 'Google sign-in with email_verified=false denied (no provider bypass)',
+    auth: {
+      uid: 'user_a',
+      token: {
+        email: 'a@example.com',
+        email_verified: false,
+        firebase: { sign_in_provider: 'google.com' },
+      },
+    },
+    path: '/stores/store_1',
+    operation: 'get',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 14,
+    name: 'Unverified email delete on stores denied',
+    auth: { uid: 'user_a', token: { email: 'a@example.com', email_verified: false } },
+    path: '/stores/store_1',
+    operation: 'delete',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 15,
+    name: 'Unverified email delete on encryptedCredentials denied',
+    auth: { uid: 'user_a', token: { email: 'a@example.com', email_verified: false } },
+    path: '/encryptedCredentials/store_1',
+    operation: 'delete',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 16,
+    name: 'Cross-user get on non-existent encryptedCredentials denied (no existence oracle)',
+    auth: { uid: 'user_a', token: { email: 'a@example.com', email_verified: true } },
+    path: '/encryptedCredentials/store_owned_by_b',
+    operation: 'get',
+    resourceExists: false,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 17,
+    name: 'Owner get on non-existent encryptedCredentials allowed for owned parent store (returns 404)',
+    auth: { uid: 'user_a', token: { email: 'a@example.com', email_verified: true } },
+    path: '/encryptedCredentials/store_owned_by_a',
+    operation: 'get',
+    resourceExists: false,
+    expected: 'ALLOWED_OR_NOT_FOUND',
+  },
+] as const;
+
+export const FIRESTORE_EMULATOR_NOTE =
+  'Execute with Firebase Firestore Emulator (@firebase/rules-unit-testing) in an environment with Java 17+ installed.';

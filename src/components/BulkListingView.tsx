@@ -192,22 +192,37 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
 
   const handleBulkAiEnrich = async () => {
     if (!user || importedRows.length === 0 || enriching) return;
+    const maxBatch = 20;
+    if (importedRows.length > maxBatch) {
+      setFeedback({
+        tone: 'error',
+        message: `Bulk AI enrichment accepts at most ${maxBatch} rows per request (currently ${importedRows.length}). Split your spreadsheet into smaller batches before enriching.`,
+      });
+      return;
+    }
     setEnriching(true);
     setFeedback(null);
     try {
       const res = await apiRequest<{
         results: Array<{
+          ok?: boolean;
           sku: string;
-          title: string;
-          seoDescription: string;
-          keyFeatures: string[];
-          searchKeywords: string[];
-          suggestedCategory: string;
+          title?: string;
+          seoDescription?: string;
+          keyFeatures?: string[];
+          searchKeywords?: string[];
+          suggestedCategory?: string;
+          error?: string;
         }>;
+        summary?: {
+          total: number;
+          succeeded: number;
+          failed: number;
+        };
       }>('/api/ai/bulk-enrich', {
         method: 'POST',
         body: {
-          items: importedRows.slice(0, 25).map((r) => ({
+          items: importedRows.map((r) => ({
             sku: r.sku,
             name: r.name,
             brand: r.brand,
@@ -217,7 +232,12 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
         },
       });
 
-      const bySku = new Map(res.results.map((item) => [item.sku, item]));
+      const bySku = new Map(
+        res.results.filter((item) => item.ok !== false).map((item) => [item.sku, item])
+      );
+      const succeeded = res.summary?.succeeded ?? bySku.size;
+      const failed = res.summary?.failed ?? res.results.length - succeeded;
+
       setImportedRows((prev) =>
         prev.map((row) => {
           const enriched = bySku.get(row.sku);
@@ -238,13 +258,16 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
         action: 'Bulk AI Catalog Enrichment',
         entityType: 'ai',
         entityName: `${res.results.length} Imported Products`,
-        status: 'success',
-        details: 'Generated factual SEO titles, descriptions, and keywords via Gemini.',
+        status: failed > 0 ? 'warning' : 'success',
+        details: `${succeeded} enriched, ${failed} failed via Gemini.`,
       });
 
       setFeedback({
-        tone: 'success',
-        message: `Enriched ${res.results.length} imported rows with Gemini AI.`,
+        tone: failed > 0 ? (succeeded > 0 ? 'info' : 'error') : 'success',
+        message:
+          failed > 0
+            ? `Bulk AI enrichment completed with partial failures: ${succeeded} enriched, ${failed} failed.`
+            : `Enriched ${succeeded} imported row(s) with Gemini AI.`,
       });
     } catch (err) {
       setFeedback({
@@ -349,6 +372,7 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
 
       for (const prod of batchProducts) {
         for (const store of targetStores) {
+          let listingId: string | null = null;
           try {
             const catRes = await apiRequest<{ categories: Array<{ id: string; name: string }> }>(
               `/api/adapters/${store.marketplaceType}/categories`,
@@ -368,9 +392,15 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
                 },
               }
             );
-            const firstCat = catRes.categories[0] || { id: 'default', name: prod.category || 'General' };
+            const matchedCat = catRes.categories[0];
+            if (!matchedCat && store.mode === 'live' && store.marketplaceType === 'daraz') {
+              throw new Error(
+                `No matching Daraz leaf category found for "${prod.category || 'product'}". Map a valid category in Listing Workflow.`
+              );
+            }
+            const firstCat = matchedCat || { id: 'default', name: prod.category || 'General' };
 
-            const listingId = await createListingDocument(user.uid, {
+            listingId = await createListingDocument(user.uid, {
               productId: prod.id,
               storeId: store.id,
               marketplaceType: store.marketplaceType,
@@ -438,6 +468,13 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
             });
             completed += 1;
           } catch (err) {
+            const errorMessage = err instanceof Error ? err.message : 'Bulk publish error';
+            if (listingId) {
+              await updateListingDocument(listingId, {
+                status: 'failed',
+                errorMessage,
+              }).catch(() => undefined);
+            }
             failed += 1;
             failures.push({
               productId: prod.id,
@@ -445,7 +482,7 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
               sku: prod.sku,
               storeId: store.id,
               storeName: store.displayName,
-              error: err instanceof Error ? err.message : 'Bulk publish error',
+              error: errorMessage,
             });
           }
           setQueueProgress({ done: completed + failed, total: totalItems, failed });
@@ -488,10 +525,14 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
   };
 
   const exportFailureReport = (job: BulkListingJob) => {
+    const escapeCsvCell = (raw: string): string => {
+      const value = String(raw ?? '');
+      const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const header = 'sku,productName,storeName,error';
-    const rows = job.failures.map(
-      (f) =>
-        `"${f.sku.replace(/"/g, '""')}","${f.productName.replace(/"/g, '""')}","${f.storeName.replace(/"/g, '""')}","${f.error.replace(/"/g, '""')}"`
+    const rows = job.failures.map((f) =>
+      [f.sku, f.productName, f.storeName, f.error].map(escapeCsvCell).join(',')
     );
     const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -563,7 +604,11 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
             <input
               type="file"
               accept=".csv,.xlsx"
-              onChange={(e) => void handleFileImport(e.target.files?.[0] || null)}
+              onChange={(e) => {
+                const file = e.target.files?.[0] || null;
+                e.target.value = '';
+                void handleFileImport(file);
+              }}
               className="hidden"
             />
             <Upload className="w-7 h-7 text-slate-400 mx-auto" />
@@ -588,8 +633,8 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
                 </button>
               </div>
               <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 text-xs">
-                {importedRows.map((r) => (
-                  <div key={r.sku} className="px-3 py-2 flex items-center justify-between gap-3">
+                {importedRows.map((r, idx) => (
+                  <div key={`${r.sku}-${idx}`} className="px-3 py-2 flex items-center justify-between gap-3">
                     <div className="min-w-0">
                       <div className="font-medium text-slate-900 truncate">{r.name}</div>
                       <div className="text-slate-500 font-mono">

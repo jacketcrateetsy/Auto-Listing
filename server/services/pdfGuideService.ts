@@ -38,10 +38,11 @@ export function generateUserGuidePdfBuffer(): Promise<Buffer> {
         'Detailed Step-by-Step Daraz Setup:\n' +
         '1. Seller Center Account: sellercenter.daraz.pk par apna seller account login karein.\n' +
         '2. Open Platform Console: open.daraz.pk par ja kar seller credentials se login karein.\n' +
-        '3. Create App: Console -> App Management -> Create App par click karein. Apna App Name aur Redirect URL enter karein.\n' +
+        '3. Create App & Callback URL: Console -> App Management -> Create App par click karein. Apna App Name aur backend Redirect/Callback URL (https://<your-backend-host>/api/daraz/oauth/callback) enter karein.\n' +
         '4. App Key & Secret Copy Karein: Daraz approval ke baad aapko App Key (Client ID) aur App Secret mil jayega.\n' +
-        '5. OAuth Authorization & Token Exchange: Daraz authorization URL (https://auth.daraz.com/oauth/authorize?response_type=code&client_id=APP_KEY&redirect_uri=...) ke zariye seller authorization code hasil karein. Backend /auth/token/create endpoint HMAC-SHA256 signature ke sath Access Token aur Refresh Token generate karega.\n' +
-        '6. Platform Configuration: Store Connections mein Daraz select karein, App Key aur Secret enter karein (vault automatically AES-256-GCM encryption apply karega).',
+        '5. Save Credentials in Store Connections: Daraz select karein, Mode ko Live Mode par set karein, aur App Key aur App Secret save karein (Access/Refresh Token khali chor dein; secrets AES-256-GCM se encrypt ho jate hain).\n' +
+        '6. Authorize with Daraz: Store card par "Authorize with Daraz" click karein. Popup mein official Daraz authorization URL (https://api.daraz.pk/oauth/authorize) khulega. Approve karne par backend GET /api/daraz/oauth/callback state verify kar ke /auth/token/create ke zariye Access Token aur Refresh Token exchange karega aur encrypted vault mein save kar dega. Token renew karne ke liye "Refresh Token" (/auth/token/refresh) use karein.\n' +
+        '7. Verify Connection: Authorization complete hone ke baad "Test Connection" click kar ke live connection verify karein.',
         { lineGap: 3 }
       );
       doc.moveDown(1);

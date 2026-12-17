@@ -21,7 +21,7 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 async function ensureUserProfile(user: User): Promise<void> {
-  if (!user.emailVerified) return;
+  if (!user.email || !user.emailVerified) return;
   const userRef = doc(db, 'users', user.uid);
   try {
     const snap = await getDoc(userRef);

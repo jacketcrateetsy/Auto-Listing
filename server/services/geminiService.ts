@@ -6,6 +6,24 @@ import type {
   MarketplaceType,
 } from '../../src/types/domain.ts';
 import { readMediaReferenceForAi } from './mediaStorage.ts';
+import { BULK_ITEM_TIMEOUT_MS, withTimeout } from './aiValidation.ts';
+
+export function safeParseGeminiJson<T>(rawText: string | undefined): T {
+  const trimmed = (rawText ?? '').trim();
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    const parsed = JSON.parse(unfenced || '{}') as unknown;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new Error('Expected a JSON object.');
+    }
+    return parsed as T;
+  } catch {
+    throw new Error('AI model returned an invalid JSON response. Please retry.');
+  }
+}
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -26,16 +44,23 @@ function getGeminiClient(): GoogleGenAI {
 
 async function generateContentWithFallback(
   ai: GoogleGenAI,
-  requestFactory: (model: string) => Parameters<typeof ai.models.generateContent>[0]
+  requestFactory: (model: string) => Parameters<typeof ai.models.generateContent>[0],
+  options: { maxAttempts?: number; timeoutMs?: number } = {}
 ): Promise<GenerateContentResponse> {
   const models = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+  const maxAttempts = options.maxAttempts ?? 2;
+  const timeoutMs = options.timeoutMs ?? 30_000;
   let lastError: unknown;
 
   for (const model of models) {
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         const params = requestFactory(model);
-        return await ai.models.generateContent(params);
+        return await withTimeout(
+          ai.models.generateContent(params),
+          timeoutMs,
+          `Gemini ${model} request`
+        );
       } catch (err: unknown) {
         lastError = err;
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -44,9 +69,9 @@ async function generateContentWithFallback(
             ? (err as { status: number }).status
             : 0;
         console.warn(
-          `Gemini API generateContent failed with model ${model} (attempt ${attempt}/3, status ${status}): ${errMsg}`
+          `Gemini API generateContent failed with model ${model} (attempt ${attempt}/${maxAttempts}, status ${status}): ${errMsg}`
         );
-        if (status === 503 || status === 429) {
+        if ((status === 503 || status === 429) && attempt < maxAttempts) {
           await new Promise((r) => setTimeout(r, 1000 * attempt));
         } else {
           break;
@@ -108,7 +133,7 @@ export async function analyzeProductImagesWithGemini(params: {
 
   const imageParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
   for (const ref of params.imageRefs.slice(0, 6)) {
-    const loaded = readMediaReferenceForAi(ref, params.uid);
+    const loaded = await readMediaReferenceForAi(ref, params.uid);
     if (loaded) {
       imageParts.push({
         inlineData: {
@@ -297,16 +322,17 @@ export async function analyzeProductImagesWithGemini(params: {
     },
   }));
 
-  const text = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(text) as AiGeneratedProductAnalysis & {
-    marketplaceAdaptation?: {
-      adaptedTitle?: string;
-      adaptedDescription?: string;
-      adaptedBullets?: string[];
-      adaptedTags?: string[];
-      formattingNotes?: string;
-    };
-  };
+  const parsed = safeParseGeminiJson<
+    AiGeneratedProductAnalysis & {
+      marketplaceAdaptation?: {
+        adaptedTitle?: string;
+        adaptedDescription?: string;
+        adaptedBullets?: string[];
+        adaptedTags?: string[];
+        formattingNotes?: string;
+      };
+    }
+  >(response.text);
 
   const adaptedRaw = parsed.marketplaceAdaptation;
   const marketplaceAdaptation: MarketplaceContentAdaptation = {
@@ -419,13 +445,13 @@ export async function adaptListingForMarketplaceWithGemini(params: {
     },
   }));
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+  const parsed = safeParseGeminiJson<{
     adaptedTitle?: string;
     adaptedDescription?: string;
     adaptedBullets?: string[];
     adaptedTags?: string[];
     formattingNotes?: string;
-  };
+  }>(response.text);
 
   return {
     storeId: params.targetMarketplace.storeId,
@@ -502,15 +528,25 @@ export async function enrichBulkProductTextWithGemini(params: {
         ],
       },
     },
-  }));
+  }),
+    { maxAttempts: 1, timeoutMs: BULK_ITEM_TIMEOUT_MS }
+  );
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-    title: string;
-    seoDescription: string;
-    keyFeatures: string[];
-    searchKeywords: string[];
-    suggestedCategory: string;
-    highlights: string[];
+  const parsed = safeParseGeminiJson<{
+    title?: string;
+    seoDescription?: string;
+    keyFeatures?: string[];
+    searchKeywords?: string[];
+    suggestedCategory?: string;
+    highlights?: string[];
+  }>(response.text);
+  return {
+    title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title : params.name,
+    seoDescription: typeof parsed.seoDescription === 'string' ? parsed.seoDescription : '',
+    keyFeatures: Array.isArray(parsed.keyFeatures) ? parsed.keyFeatures : [],
+    searchKeywords: Array.isArray(parsed.searchKeywords) ? parsed.searchKeywords : [],
+    suggestedCategory:
+      typeof parsed.suggestedCategory === 'string' ? parsed.suggestedCategory : params.category || '',
+    highlights: Array.isArray(parsed.highlights) ? parsed.highlights : [],
   };
-  return parsed;
 }

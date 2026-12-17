@@ -22,6 +22,14 @@ export interface CredentialStatusSummary {
   updatedAt: string;
 }
 
+export interface CredentialDeleteResult {
+  storeId: string;
+  deleted: boolean;
+  alreadyAbsent: boolean;
+  verified: boolean;
+  backend: 'firestore-aes-256-gcm' | 'gcp-secret-manager';
+}
+
 export interface EncryptedCredentialDocument {
   ownerId: string;
   storeId: string;
@@ -515,7 +523,7 @@ class GcpSecretManagerStorageProvider implements CredentialStorageProvider {
     const secretId = this.getSecretId(auth.ownerId, record.storeId);
     const baseUrl = `https://secretmanager.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/secrets`;
 
-    await fetch(`${baseUrl}?secretId=${encodeURIComponent(secretId)}`, {
+    const createRes = await fetch(`${baseUrl}?secretId=${encodeURIComponent(secretId)}`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -523,6 +531,9 @@ class GcpSecretManagerStorageProvider implements CredentialStorageProvider {
       },
       body: JSON.stringify({ replication: { automatic: {} } }),
     });
+    if (!createRes.ok && createRes.status !== 409) {
+      throw new Error(`GCP Secret Manager create secret failed with HTTP ${createRes.status}.`);
+    }
 
     const addVerRes = await fetch(`${baseUrl}/${encodeURIComponent(secretId)}:addVersion`, {
       method: 'POST',
@@ -575,26 +586,35 @@ class GcpSecretManagerStorageProvider implements CredentialStorageProvider {
 
   async deleteRecord(auth: AuthContextForVault, storeId: string): Promise<void> {
     const projectId = process.env.GCP_PROJECT_ID?.trim();
-    if (projectId) {
-      try {
-        const token = await this.getGcpAccessToken();
-        const secretId = this.getSecretId(auth.ownerId, storeId);
-        await fetch(
-          `https://secretmanager.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(secretId)}`,
-          {
-            method: 'DELETE',
-            headers: { Authorization: `Bearer ${token}` },
-          }
-        );
-      } catch {
-        // Proceed with Firestore cleanup
+    if (!projectId) {
+      throw new Error('GCP_PROJECT_ID is required when GCP_SECRET_MANAGER_ENABLED=true.');
+    }
+    const token = await this.getGcpAccessToken();
+    const secretId = this.getSecretId(auth.ownerId, storeId);
+    const delRes = await fetch(
+      `https://secretmanager.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(secretId)}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
       }
+    );
+    if (!delRes.ok && delRes.status !== 404) {
+      throw new Error(`GCP Secret Manager delete failed with HTTP ${delRes.status}.`);
     }
     await this.firestoreIndex.deleteRecord(auth, storeId);
   }
 }
 
+let credentialProviderOverride: CredentialStorageProvider | null = null;
+
+export function setCredentialProviderForTesting(provider: CredentialStorageProvider | null): void {
+  credentialProviderOverride = provider;
+}
+
 function getCredentialStorageProvider(): CredentialStorageProvider {
+  if (credentialProviderOverride) {
+    return credentialProviderOverride;
+  }
   if (isGcpSecretManagerEnabled()) {
     return new GcpSecretManagerStorageProvider();
   }
@@ -608,15 +628,26 @@ export async function saveStoreCredentials(
   mergeExisting = true
 ): Promise<CredentialStatusSummary> {
   validateIds(auth.ownerId, storeId);
-  const { verifyOwnedStoreIfExists } = await import('./firestoreResourceService.ts');
-  await verifyOwnedStoreIfExists(auth, storeId);
+  if (!credentialProviderOverride) {
+    const { verifyOwnedStoreExists } = await import('./firestoreResourceService.ts');
+    await verifyOwnedStoreExists(auth, storeId);
+  }
   const provider = getCredentialStorageProvider();
   let merged: StoreSecretPayload = {};
 
   if (mergeExisting) {
     try {
       merged = await getDecryptedStoreCredentials(auth, storeId);
-    } catch {
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '';
+      if (
+        message.startsWith('Forbidden:') ||
+        message.startsWith('Failed to read') ||
+        message.startsWith('GCP_PROJECT_ID') ||
+        message.startsWith('Unable to acquire')
+      ) {
+        throw err;
+      }
       merged = {};
     }
   }
@@ -726,8 +757,33 @@ export async function getDecryptedStoreCredentials(
 export async function deleteStoreCredentials(
   auth: AuthContextForVault,
   storeId: string
-): Promise<void> {
+): Promise<CredentialDeleteResult> {
   validateIds(auth.ownerId, storeId);
   const provider = getCredentialStorageProvider();
+  const existing = await provider.loadEncryptedRecord(auth, storeId);
+
+  if (!existing && provider.backendName === 'firestore-aes-256-gcm') {
+    return {
+      storeId,
+      deleted: false,
+      alreadyAbsent: true,
+      verified: true,
+      backend: provider.backendName,
+    };
+  }
+
   await provider.deleteRecord(auth, storeId);
+
+  const remaining = await provider.loadEncryptedRecord(auth, storeId);
+  if (remaining !== null) {
+    throw new Error('Credential deletion verification failed: encrypted credential record still exists.');
+  }
+
+  return {
+    storeId,
+    deleted: Boolean(existing),
+    alreadyAbsent: !existing,
+    verified: true,
+    backend: provider.backendName,
+  };
 }

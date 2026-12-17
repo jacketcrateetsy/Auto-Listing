@@ -1,5 +1,6 @@
 import {
   Check,
+  Copy,
   ExternalLink,
   FileText,
   KeyRound,
@@ -11,9 +12,9 @@ import {
   Unplug,
   Wrench,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest } from '../lib/apiClient';
+import { apiRequest, buildApiUrl, getApiBaseUrl } from '../lib/apiClient';
 import {
   createStoreDocument,
   deleteStoreDocument,
@@ -52,7 +53,21 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
   const [editingStore, setEditingStore] = useState<StoreConnection | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [connectingOAuthId, setConnectingOAuthId] = useState<string | null>(null);
+  const [copiedCallback, setCopiedCallback] = useState(false);
+  const [configuredCallbackUrl, setConfiguredCallbackUrl] = useState<string>(() => {
+    if (typeof window === 'undefined') return '/api/daraz/oauth/callback';
+    const base = getApiBaseUrl();
+    return `${base || window.location.origin}/api/daraz/oauth/callback`;
+  });
   const [feedback, setFeedback] = useState<{ tone: 'success' | 'error' | 'info'; message: string } | null>(null);
+
+  const storesRef = useRef(stores);
+  storesRef.current = stores;
+  const oauthPopupRef = useRef<Window | null>(null);
+  const oauthPollTimerRef = useRef<number | null>(null);
+  const oauthHandledRef = useRef(false);
+  const oauthExpectedOriginRef = useRef<string>('');
   const [confirmAction, setConfirmAction] = useState<{
     type: 'delete' | 'disconnect';
     store: StoreConnection;
@@ -75,7 +90,7 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    fetch('/api/adapters/definitions')
+    fetch(buildApiUrl('/api/adapters/definitions'))
       .then((r) => r.json())
       .then((d: { adapters?: AdapterDefinition[] }) => {
         if (Array.isArray(d.adapters)) setDefinitions(d.adapters);
@@ -83,6 +98,126 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
       .catch(() => {
         // Fallback metadata
       });
+  }, []);
+
+  useEffect(() => {
+    if (!user?.emailVerified) return;
+    let active = true;
+    apiRequest<{ callbackUrl?: string }>('/api/daraz/oauth/config')
+      .then((res) => {
+        if (active && res.callbackUrl) {
+          setConfiguredCallbackUrl(res.callbackUrl);
+        }
+      })
+      .catch(() => {
+        // Keep derived fallback callback URL
+      });
+    return () => {
+      active = false;
+    };
+  }, [user?.emailVerified]);
+
+  const clearOAuthTracking = useCallback(() => {
+    if (oauthPollTimerRef.current !== null) {
+      window.clearInterval(oauthPollTimerRef.current);
+      oauthPollTimerRef.current = null;
+    }
+    oauthPopupRef.current = null;
+    oauthExpectedOriginRef.current = '';
+    setConnectingOAuthId(null);
+  }, []);
+
+  const syncStoreOAuthStatus = useCallback(
+    async (storeId: string, status: StoreCredentialStatus) => {
+      if (!user) return;
+      const store = storesRef.current.find((s) => s.id === storeId);
+      const storeName = store?.displayName || 'Daraz store';
+      const note = 'Authorized via Daraz OAuth. Encrypted tokens saved. Click Test Connection to verify.';
+
+      await updateStoreDocument(storeId, {
+        oauthConnected: Boolean(status.hasAccessToken),
+        hasAppSecret: status.hasAppSecret,
+        hasAccessToken: status.hasAccessToken,
+        hasRefreshToken: status.hasRefreshToken,
+        secretFingerprint: status.secretFingerprint,
+        status: 'disconnected',
+        lastTestMessage: note,
+      });
+
+      await logActivity(user.uid, {
+        action: 'Authorized Daraz via OAuth',
+        entityType: 'credentials',
+        entityName: storeName,
+        status: 'success',
+        details: `Daraz OAuth tokens encrypted and saved in backend vault (${status.storageBackend}).`,
+      });
+
+      setFeedback({
+        tone: 'success',
+        message: `${storeName}: ${note}`,
+      });
+    },
+    [user]
+  );
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (!oauthPopupRef.current || event.source !== oauthPopupRef.current) {
+        return;
+      }
+
+      let expectedOrigin = oauthExpectedOriginRef.current;
+      if (!expectedOrigin) {
+        try {
+          expectedOrigin = new URL(configuredCallbackUrl).origin;
+        } catch {
+          expectedOrigin = getApiBaseUrl() || window.location.origin;
+        }
+      }
+      if (event.origin !== expectedOrigin) {
+        return;
+      }
+
+      const data = event.data as
+        | { type?: 'DARAZ_OAUTH_SUCCESS'; storeId?: string; credentialStatus?: StoreCredentialStatus }
+        | { type?: 'DARAZ_OAUTH_ERROR'; storeId?: string; error?: string }
+        | null;
+      if (!data || typeof data !== 'object') return;
+
+      if (data.type === 'DARAZ_OAUTH_SUCCESS' && data.storeId && data.credentialStatus) {
+        oauthHandledRef.current = true;
+        clearOAuthTracking();
+        void syncStoreOAuthStatus(data.storeId, data.credentialStatus).catch((err) => {
+          setFeedback({
+            tone: 'error',
+            message:
+              err instanceof Error
+                ? `Daraz authorized, but updating store status failed: ${err.message}`
+                : 'Daraz authorized, but updating store status failed.',
+          });
+        });
+      } else if (data.type === 'DARAZ_OAUTH_ERROR') {
+        oauthHandledRef.current = true;
+        clearOAuthTracking();
+        setFeedback({
+          tone: 'error',
+          message: data.error || 'Daraz OAuth authorization failed. Please try again.',
+        });
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+    };
+  }, [clearOAuthTracking, configuredCallbackUrl, syncStoreOAuthStatus]);
+
+  useEffect(() => {
+    return () => {
+      if (oauthPollTimerRef.current !== null) {
+        window.clearInterval(oauthPollTimerRef.current);
+      }
+    };
   }, []);
 
   const currentDef = definitions.find((d) => d.marketplaceType === marketplaceType);
@@ -146,82 +281,145 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
       const hasSecretInput = Boolean(
         appSecret.trim() || accessToken.trim() || refreshToken.trim() || customHeaderValue.trim()
       );
-
-      let credStatus: StoreCredentialStatus | null = null;
-      if (hasSecretInput || !editingStore) {
-        credStatus = await apiRequest<StoreCredentialStatus>(
-          `/api/stores/${encodeURIComponent(storeId)}/credentials`,
-          {
-            method: 'PUT',
-            body: {
-              appSecret: appSecret.trim() || undefined,
-              accessToken: accessToken.trim() || undefined,
-              refreshToken: refreshToken.trim() || undefined,
-              customHeaderName: customHeaderName.trim() || undefined,
-              customHeaderValue: customHeaderValue.trim() || undefined,
-              mergeExisting: Boolean(editingStore),
-            },
-          }
-        );
-      } else {
-        credStatus = await apiRequest<StoreCredentialStatus>(
-          `/api/stores/${encodeURIComponent(storeId)}/credentials/status`
-        );
-      }
-
       const def = definitions.find((d) => d.marketplaceType === marketplaceType);
-      const nextStatus =
-        mode === 'demo'
-          ? 'demo'
-          : credStatus.hasAccessToken || credStatus.hasAppSecret
-            ? 'connected'
-            : 'disconnected';
+      const oauthSupported = Boolean(
+        def?.supportsOAuth ??
+          (marketplaceType === 'daraz' || marketplaceType === 'shopify' || marketplaceType === 'custom')
+      );
+      const trimmedName = displayName.trim();
+      const trimmedBaseUrl = apiBaseUrl.trim();
+      const trimmedAppKey = appKey.trim();
+      const trimmedAccountId = accountIdentifier.trim();
 
       if (editingStore) {
+        const credStatus = hasSecretInput
+          ? await apiRequest<StoreCredentialStatus>(
+              `/api/stores/${encodeURIComponent(storeId)}/credentials`,
+              {
+                method: 'PUT',
+                body: {
+                  appSecret: appSecret.trim() || undefined,
+                  accessToken: accessToken.trim() || undefined,
+                  refreshToken: refreshToken.trim() || undefined,
+                  customHeaderName: customHeaderName.trim() || undefined,
+                  customHeaderValue: customHeaderValue.trim() || undefined,
+                  mergeExisting: true,
+                },
+              }
+            )
+          : await apiRequest<StoreCredentialStatus>(
+              `/api/stores/${encodeURIComponent(storeId)}/credentials/status`
+            );
+
+        const connectionChanged =
+          hasSecretInput ||
+          editingStore.mode !== mode ||
+          trimmedBaseUrl !== editingStore.apiBaseUrl ||
+          trimmedAppKey !== (editingStore.appKey || '');
+        const hasAnySecret = credStatus.hasAccessToken || credStatus.hasAppSecret;
+        const nextStatus =
+          mode === 'demo'
+            ? 'demo'
+            : !hasAnySecret || connectionChanged
+              ? 'disconnected'
+              : editingStore.status;
+        const nextTestMessage =
+          mode === 'demo'
+            ? 'Configured in Demo Mode (mock responses enabled).'
+            : connectionChanged && hasAnySecret
+              ? 'Credentials or endpoint updated. Click Test Connection to verify.'
+              : !hasAnySecret
+                ? 'No credentials configured in backend vault.'
+                : editingStore.lastTestMessage || '';
+
         await updateStoreDocument(storeId, {
-          displayName: displayName.trim(),
+          displayName: trimmedName,
           marketplaceType,
-          apiBaseUrl: apiBaseUrl.trim(),
-          appKey: appKey.trim(),
-          accountIdentifier: accountIdentifier.trim(),
+          apiBaseUrl: trimmedBaseUrl,
+          appKey: trimmedAppKey,
+          accountIdentifier: trimmedAccountId,
           mode,
           status: nextStatus,
-          oauthSupported: Boolean(def?.supportsOAuth ?? (marketplaceType === 'daraz' || marketplaceType === 'shopify' || marketplaceType === 'custom')),
+          oauthSupported,
           oauthConnected: Boolean(credStatus.hasAccessToken),
           hasAppSecret: credStatus.hasAppSecret,
           hasAccessToken: credStatus.hasAccessToken,
           hasRefreshToken: credStatus.hasRefreshToken,
           secretFingerprint: credStatus.secretFingerprint,
+          lastTestMessage: nextTestMessage,
         });
         await logActivity(user.uid, {
-          action: 'Updated Store & Encrypted Credentials',
-          entityType: 'credentials',
-          entityName: displayName.trim(),
+          action: hasSecretInput ? 'Updated Store & Encrypted Credentials' : 'Updated Store Configuration',
+          entityType: hasSecretInput ? 'credentials' : 'store',
+          entityName: trimmedName,
           status: mode === 'demo' ? 'demo' : 'success',
-          details: `Credentials encrypted in backend vault (${credStatus.storageBackend}).`,
+          details: hasSecretInput
+            ? `Credentials encrypted in backend vault (${credStatus.storageBackend}). Re-test connection to verify.`
+            : 'Updated store metadata.',
         });
       } else {
+        // Create the parent store document first so Firestore rules can verify ownership
+        // before writing or reading encryptedCredentials/{storeId}.
         await createStoreDocument(storeId, user.uid, {
-          displayName: displayName.trim(),
+          displayName: trimmedName,
           marketplaceType,
-          apiBaseUrl: apiBaseUrl.trim(),
-          appKey: appKey.trim(),
-          accountIdentifier: accountIdentifier.trim(),
+          apiBaseUrl: trimmedBaseUrl,
+          appKey: trimmedAppKey,
+          accountIdentifier: trimmedAccountId,
           mode,
-          status: nextStatus,
-          oauthSupported: Boolean(def?.supportsOAuth ?? (marketplaceType === 'daraz' || marketplaceType === 'shopify' || marketplaceType === 'custom')),
-          oauthConnected: Boolean(credStatus.hasAccessToken),
-          hasAppSecret: credStatus.hasAppSecret,
-          hasAccessToken: credStatus.hasAccessToken,
-          hasRefreshToken: credStatus.hasRefreshToken,
-          secretFingerprint: credStatus.secretFingerprint,
+          status: mode === 'demo' ? 'demo' : 'disconnected',
+          oauthSupported,
+          oauthConnected: false,
+          hasAppSecret: false,
+          hasAccessToken: false,
+          hasRefreshToken: false,
+          secretFingerprint: '',
           lastTestedAt: '',
-          lastTestMessage: mode === 'demo' ? 'Configured in Demo Mode (mock responses enabled).' : '',
+          lastTestMessage:
+            mode === 'demo'
+              ? 'Configured in Demo Mode (mock responses enabled).'
+              : hasSecretInput
+                ? 'Encrypting credentials...'
+                : 'Store created. Add credentials and click Test Connection to verify.',
         });
+
+        if (hasSecretInput) {
+          try {
+            const credStatus = await apiRequest<StoreCredentialStatus>(
+              `/api/stores/${encodeURIComponent(storeId)}/credentials`,
+              {
+                method: 'PUT',
+                body: {
+                  appSecret: appSecret.trim() || undefined,
+                  accessToken: accessToken.trim() || undefined,
+                  refreshToken: refreshToken.trim() || undefined,
+                  customHeaderName: customHeaderName.trim() || undefined,
+                  customHeaderValue: customHeaderValue.trim() || undefined,
+                  mergeExisting: false,
+                },
+              }
+            );
+            await updateStoreDocument(storeId, {
+              oauthConnected: Boolean(credStatus.hasAccessToken),
+              hasAppSecret: credStatus.hasAppSecret,
+              hasAccessToken: credStatus.hasAccessToken,
+              hasRefreshToken: credStatus.hasRefreshToken,
+              secretFingerprint: credStatus.secretFingerprint,
+              lastTestMessage:
+                mode === 'demo'
+                  ? 'Configured in Demo Mode (mock responses enabled).'
+                  : 'Credentials saved. Click Test Connection to verify.',
+            });
+          } catch (credErr) {
+            await deleteStoreDocument(storeId).catch(() => undefined);
+            throw credErr;
+          }
+        }
+
         await logActivity(user.uid, {
-          action: 'Connected Store Account',
+          action: 'Added Store Account',
           entityType: 'store',
-          entityName: displayName.trim(),
+          entityName: trimmedName,
           status: mode === 'demo' ? 'demo' : 'success',
           details: `Added ${marketplaceLabel(marketplaceType)} account in ${mode.toUpperCase()} mode.`,
         });
@@ -230,7 +428,13 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
       setShowAddModal(false);
       setFeedback({
         tone: 'success',
-        message: `Store "${displayName.trim()}" saved. Secrets were encrypted on the backend (AES-256-GCM) with only ciphertext stored in Firestore.`,
+        message: hasSecretInput
+          ? mode === 'live'
+            ? marketplaceType === 'daraz' && !accessToken.trim() && !editingStore?.hasAccessToken
+              ? `Store "${trimmedName}" saved. Click "Authorize with Daraz" on the store card to complete OAuth sign-in.`
+              : `Store "${trimmedName}" saved. Secrets were encrypted on the backend (AES-256-GCM). Click "Test Connection" to verify live access.`
+            : `Store "${trimmedName}" saved in Demo Mode with encrypted credentials stored as ciphertext.`
+          : `Store "${trimmedName}" saved.`,
       });
     } catch (err) {
       setFeedback({
@@ -350,18 +554,112 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
     }
   };
 
+  const handleConnectDarazOAuth = async (store: StoreConnection) => {
+    if (!user || connectingOAuthId) return;
+    setFeedback(null);
+
+    if (store.marketplaceType !== 'daraz' || store.mode !== 'live') {
+      setFeedback({
+        tone: 'error',
+        message: 'Switch this Daraz store to Live Mode before starting OAuth authorization.',
+      });
+      return;
+    }
+
+    if (!store.appKey?.trim() || !store.hasAppSecret) {
+      setFeedback({
+        tone: 'error',
+        message: 'Save your Daraz App Key and App Secret first (click Edit Credentials), then click Authorize with Daraz.',
+      });
+      return;
+    }
+
+    setConnectingOAuthId(store.id);
+    oauthHandledRef.current = false;
+    const startedAtMs = Date.now();
+    const hadTokenBefore = Boolean(store.hasAccessToken);
+    const beforeFingerprint = store.secretFingerprint || '';
+
+    try {
+      const res = await apiRequest<{ url: string; callbackUrl: string }>(
+        `/api/daraz/oauth/url?storeId=${encodeURIComponent(store.id)}`,
+        { credentials: 'include', forceRefreshToken: true }
+      );
+
+      if (res.callbackUrl) {
+        setConfiguredCallbackUrl(res.callbackUrl);
+        try {
+          oauthExpectedOriginRef.current = new URL(res.callbackUrl).origin;
+        } catch {
+          oauthExpectedOriginRef.current = getApiBaseUrl() || window.location.origin;
+        }
+      }
+
+      const popup = window.open(res.url, 'daraz_oauth_popup', 'width=600,height=700');
+      if (!popup) {
+        clearOAuthTracking();
+        setFeedback({
+          tone: 'error',
+          message: 'Popup was blocked by your browser. Please allow popups for this site and click Authorize with Daraz again.',
+        });
+        return;
+      }
+
+      oauthPopupRef.current = popup;
+      oauthPollTimerRef.current = window.setInterval(() => {
+        if (!popup.closed) return;
+        const alreadyHandled = oauthHandledRef.current;
+        clearOAuthTracking();
+        if (alreadyHandled) return;
+
+        // Re-check vault status in case the user completed OAuth and cross-origin isolation closed window.opener.
+        void apiRequest<StoreCredentialStatus>(`/api/stores/${encodeURIComponent(store.id)}/credentials/status`)
+          .then((status) => {
+            const updatedMs = status.updatedAt ? Date.parse(status.updatedAt) : NaN;
+            const freshlySaved =
+              status.hasAccessToken &&
+              (!hadTokenBefore ||
+                status.secretFingerprint !== beforeFingerprint ||
+                (Number.isFinite(updatedMs) && updatedMs >= startedAtMs - 5000));
+            if (freshlySaved) {
+              return syncStoreOAuthStatus(store.id, status);
+            }
+            return undefined;
+          })
+          .catch(() => {
+            // Popup closed without verified token change
+          });
+      }, 500);
+    } catch (err) {
+      clearOAuthTracking();
+      setFeedback({
+        tone: 'error',
+        message: err instanceof Error ? err.message : 'Failed to start Daraz OAuth authorization.',
+      });
+    }
+  };
+
+  const handleCopyCallbackUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(configuredCallbackUrl);
+      setCopiedCallback(true);
+      window.setTimeout(() => setCopiedCallback(false), 2000);
+    } catch {
+      setFeedback({
+        tone: 'info',
+        message: `Copy manually from the Callback URL field: ${configuredCallbackUrl}`,
+      });
+    }
+  };
+
   const executeDisconnectStore = async (store: StoreConnection) => {
     if (!user) return;
     setActionProcessing(true);
     setFeedback(null);
     try {
-      try {
-        await apiRequest(`/api/stores/${encodeURIComponent(store.id)}/credentials`, {
-          method: 'DELETE',
-        });
-      } catch (credErr) {
-        console.warn('Backend credential wipe notice (non-fatal):', credErr);
-      }
+      await apiRequest(`/api/stores/${encodeURIComponent(store.id)}/credentials`, {
+        method: 'DELETE',
+      });
       await updateStoreDocument(store.id, {
         status: 'disconnected',
         oauthConnected: false,
@@ -376,19 +674,22 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
         entityType: 'credentials',
         entityName: store.displayName,
         status: 'warning',
-        details: 'Encrypted credentials removed from server vault.',
+        details: 'Encrypted credentials removed from server vault and deletion verified.',
       });
       setFeedback({
         tone: 'info',
         message: `${store.displayName} disconnected and encrypted secrets wiped from backend vault.`,
       });
-      setConfirmAction(null);
     } catch (err) {
       setFeedback({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Failed to disconnect store.',
+        message:
+          err instanceof Error
+            ? `Failed to disconnect store: ${err.message}`
+            : 'Failed to disconnect store because credential deletion could not be verified.',
       });
     } finally {
+      setConfirmAction(null);
       setActionProcessing(false);
     }
   };
@@ -398,32 +699,31 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
     setActionProcessing(true);
     setFeedback(null);
     try {
-      try {
-        await apiRequest(`/api/stores/${encodeURIComponent(store.id)}/credentials`, {
-          method: 'DELETE',
-        });
-      } catch (credErr) {
-        console.warn('Backend credential wipe notice (non-fatal):', credErr);
-      }
+      await apiRequest(`/api/stores/${encodeURIComponent(store.id)}/credentials`, {
+        method: 'DELETE',
+      });
       await deleteStoreDocument(store.id);
       await logActivity(user.uid, {
         action: 'Removed Store Connection',
         entityType: 'store',
         entityName: store.displayName,
         status: 'info',
-        details: 'Deleted store configuration and encrypted secrets.',
+        details: 'Deleted store configuration and verified encrypted credential deletion.',
       });
       setFeedback({
         tone: 'success',
         message: `Store "${store.displayName}" deleted successfully.`,
       });
-      setConfirmAction(null);
     } catch (err) {
       setFeedback({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Failed to delete store.',
+        message:
+          err instanceof Error
+            ? `Failed to delete store: ${err.message}`
+            : 'Failed to delete store because credential deletion could not be verified.',
       });
     } finally {
+      setConfirmAction(null);
       setActionProcessing(false);
     }
   };
@@ -619,6 +919,28 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
 
               <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
+                  {store.marketplaceType === 'daraz' && store.mode === 'live' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleConnectDarazOAuth(store)}
+                      disabled={connectingOAuthId !== null}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                        store.oauthConnected
+                          ? 'text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100'
+                          : 'text-white bg-blue-600 hover:bg-blue-700'
+                      }`}
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>
+                        {connectingOAuthId === store.id
+                          ? 'Waiting for Daraz...'
+                          : store.oauthConnected
+                            ? 'Re-authorize Daraz'
+                            : 'Authorize with Daraz'}
+                      </span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => void handleTestConnection(store)}
@@ -879,14 +1201,38 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
                 </div>
               )}
 
-              {currentDef?.supportsOAuth && (
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-3 text-xs text-slate-600">
-                  <span>
-                    OAuth 2.0 ready: Paste your authorized Access & Refresh tokens or trigger OAuth token
-                    refresh from the store card.
-                  </span>
-                  <ExternalLink className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+              {marketplaceType === 'daraz' ? (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2 text-xs text-slate-600">
+                  <div className="font-medium text-slate-800">Daraz OAuth 2.0 Callback URL</div>
+                  <p>
+                    Register this exact Callback URL in the Daraz Developer Portal (open.daraz.pk &rarr; App
+                    Management). In Live Mode, save your App Key and App Secret first (leave Access &amp; Refresh
+                    Token blank), then click <strong>Authorize with Daraz</strong> on the store card.
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 min-w-0 truncate px-2.5 py-1.5 bg-white border border-slate-200 rounded font-mono text-[11px] text-slate-800">
+                      {configuredCallbackUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyCallbackUrl()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {copiedCallback ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedCallback ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
                 </div>
+              ) : (
+                currentDef?.supportsOAuth && (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-3 text-xs text-slate-600">
+                    <span>
+                      OAuth 2.0 ready: Paste your authorized Access &amp; Refresh tokens or trigger OAuth token
+                      refresh from the store card.
+                    </span>
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                  </div>
+                )
               )}
 
               <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-3">
@@ -950,10 +1296,11 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
                   <strong>Daraz OAuth Setup Steps (Detail Guide):</strong><br />
                   1. <strong>Seller Center Login:</strong> Sab se pehle sellercenter.daraz.pk par ja kar apna Daraz Seller Center account login karein.<br />
                   2. <strong>Open Platform Console:</strong> open.daraz.pk par jayein aur seller credentials se login karein.<br />
-                  3. <strong>Create App:</strong> Console &gt; App Management &gt; Create App par click karein. Apna App Name, description, aur callback URL enter karein.<br />
-                  4. <strong>App Key & Secret Hasil Karein:</strong> Daraz review aur approval ke baad aapko <strong>App Key (Client ID)</strong> aur <strong>App Secret</strong> mil jayega.<br />
-                  5. <strong>OAuth Token Exchange:</strong> Daraz authorization URL (<code>https://auth.daraz.com/oauth/authorize?response_type=code&client_id=APP_KEY&redirect_uri=...</code>) ke zariye authorization code hasil karein. Hamara backend server /auth/token/create endpoint par HMAC-SHA256 signature signing ke sath Access Token aur Refresh Token securely generate karta hai.<br />
-                  6. <strong>Platform Configuration:</strong> Store Connections mein Daraz select karein, Mode ko <em>Live Mode</em> par set karein, App Key aur Secret enter karein, aur <em>Test Connection</em> par click karein.
+                  3. <strong>Create App &amp; Callback URL:</strong> Console &gt; App Management &gt; Create App par click karein. Apna App Name, description, aur exact Callback URL enter karein: <code>{configuredCallbackUrl}</code><br />
+                  4. <strong>App Key &amp; Secret Hasil Karein:</strong> Daraz review aur approval ke baad aapko <strong>App Key (Client ID)</strong> aur <strong>App Secret</strong> mil jayega.<br />
+                  5. <strong>Save App Credentials:</strong> Store Connections mein Daraz select karein, Mode ko <em>Live Mode</em> par set karein, aur apna App Key aur App Secret save karein (Access Token aur Refresh Token khali chor dein).<br />
+                  6. <strong>Authorize with Daraz:</strong> Store card par <em>Authorize with Daraz</em> click karein. Popup mein official Daraz authorization page (<code>https://api.daraz.pk/oauth/authorize</code>) khulega. Seller account se approve karte hi backend callback (<code>/api/daraz/oauth/callback</code>) automatic state verify kar ke <code>/auth/token/create</code> se <strong>Access Token</strong> aur <strong>Refresh Token</strong> exchange karega aur encrypted vault mein save kar dega. Baad mein token expire hone par <em>Refresh Token</em> (<code>/auth/token/refresh</code>) use karein.<br />
+                  7. <strong>Verify Connection:</strong> Authorization complete hone ke baad store card par <em>Test Connection</em> click karein.
                 </p>
               </div>
 
@@ -991,7 +1338,7 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
 
             <div className="pt-4 border-t border-slate-200 flex items-center justify-between gap-3">
               <a
-                href="/api/docs/user-guide.pdf"
+                href={buildApiUrl('/api/docs/user-guide.pdf')}
                 download="Multi-Store-AI-Agent-User-Guide.pdf"
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors"
               >

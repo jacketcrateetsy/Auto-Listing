@@ -64,6 +64,15 @@ export function ListingWorkflowView({
 
   const selectedProduct = products.find((p) => p.id === selectedProductId) || null;
   const selectedStore = stores.find((s) => s.id === selectedStoreId) || null;
+  const existingListing =
+    selectedProduct && selectedStore
+      ? listings.find(
+          (l) =>
+            l.productId === selectedProduct.id &&
+            l.storeId === selectedStore.id &&
+            Boolean(l.externalListingId)
+        ) || null
+      : null;
 
   useEffect(() => {
     if (selectedProduct) {
@@ -160,8 +169,14 @@ export function ListingWorkflowView({
       .then((res) => {
         if (!cancelled) setAttributes(res.attributes);
       })
-      .catch(() => {
-        // Handled cleanly
+      .catch((err) => {
+        if (!cancelled) {
+          setAttributes([]);
+          setFeedback({
+            tone: 'error',
+            message: err instanceof Error ? err.message : 'Failed to load category attributes.',
+          });
+        }
       });
     return () => {
       cancelled = true;
@@ -229,26 +244,51 @@ export function ListingWorkflowView({
     setSubmitting(true);
     setFeedback(null);
 
+    let listingId: string | null = existingListing?.id || null;
     try {
-      const listingId = await createListingDocument(user.uid, {
-        productId: selectedProduct.id,
-        storeId: selectedStore.id,
-        marketplaceType: selectedStore.marketplaceType,
-        storeName: selectedStore.displayName,
-        productName: selectedProduct.name,
-        productSku: selectedProduct.sku,
-        mappedCategoryId,
-        mappedCategoryName,
-        mappedAttributes,
-        listingTitle: listingTitle.trim(),
-        listingPrice: Number(listingPrice) || 0,
-        listingStock: Math.max(0, Math.floor(Number(listingStock) || 0)),
-        mode: selectedStore.mode,
-        isDemoMock: selectedStore.mode === 'demo',
-        status: 'publishing',
-        retryCount: 0,
-        userConfirmed: true,
-      });
+      const numericPrice = Number(listingPrice) || 0;
+      const numericStock = Math.max(0, Math.floor(Number(listingStock) || 0));
+
+      if (existingListing) {
+        listingId = existingListing.id;
+        // Two separate updates match the two field-scoped branches in firestore.rules.
+        await updateListingDocument(existingListing.id, {
+          mappedCategoryId,
+          mappedCategoryName,
+          mappedAttributes,
+          listingTitle: listingTitle.trim(),
+          listingPrice: numericPrice,
+          listingStock: numericStock,
+          userConfirmed: true,
+        });
+        await updateListingDocument(existingListing.id, {
+          status: 'publishing',
+          mode: selectedStore.mode,
+          isDemoMock: selectedStore.mode === 'demo',
+          errorMessage: '',
+          userConfirmed: true,
+        });
+      } else {
+        listingId = await createListingDocument(user.uid, {
+          productId: selectedProduct.id,
+          storeId: selectedStore.id,
+          marketplaceType: selectedStore.marketplaceType,
+          storeName: selectedStore.displayName,
+          productName: selectedProduct.name,
+          productSku: selectedProduct.sku,
+          mappedCategoryId,
+          mappedCategoryName,
+          mappedAttributes,
+          listingTitle: listingTitle.trim(),
+          listingPrice: numericPrice,
+          listingStock: numericStock,
+          mode: selectedStore.mode,
+          isDemoMock: selectedStore.mode === 'demo',
+          status: 'publishing',
+          retryCount: 0,
+          userConfirmed: true,
+        });
+      }
 
       const res = await apiRequest<{
         ok: boolean;
@@ -274,26 +314,32 @@ export function ListingWorkflowView({
           mappedCategoryName,
           mappedAttributes,
           listingTitle: listingTitle.trim(),
-          listingPrice: Number(listingPrice) || 0,
-          listingStock: Math.max(0, Math.floor(Number(listingStock) || 0)),
+          listingPrice: numericPrice,
+          listingStock: numericStock,
           userConfirmed: true,
+          externalListingId: existingListing?.externalListingId || undefined,
         },
       });
 
+      const resolvedExternalId = res.externalListingId || existingListing?.externalListingId || '';
       await updateListingDocument(listingId, {
         status: res.ok ? res.status : 'failed',
         isDemoMock: res.isDemoMock,
-        externalListingId: res.externalListingId || '',
-        externalListingUrl: res.externalListingUrl || '',
+        externalListingId: resolvedExternalId,
+        externalListingUrl: res.externalListingUrl || existingListing?.externalListingUrl || '',
         errorMessage: res.ok ? '' : res.message,
-        publishedAt: res.ok ? new Date().toISOString() : '',
+        publishedAt: res.ok ? new Date().toISOString() : existingListing?.publishedAt || '',
       });
 
       await logActivity(user.uid, {
         action: res.ok
           ? res.isDemoMock
-            ? 'Simulated Demo Listing'
-            : 'Published Live Listing'
+            ? existingListing
+              ? 'Simulated Demo Listing Update'
+              : 'Simulated Demo Listing'
+            : existingListing
+              ? 'Updated Live Listing'
+              : 'Published Live Listing'
           : 'Listing Publish Failed',
         entityType: 'listing',
         entityName: `${listingTitle.trim()} -> ${selectedStore.displayName}`,
@@ -307,9 +353,17 @@ export function ListingWorkflowView({
       });
       setUserConfirmed(false);
     } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Listing submission failed.';
+      if (listingId) {
+        await updateListingDocument(listingId, {
+          status: 'failed',
+          errorMessage,
+          ...(existingListing?.externalListingId ? { externalListingId: existingListing.externalListingId } : {}),
+        }).catch(() => undefined);
+      }
       setFeedback({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Listing submission failed.',
+        message: errorMessage,
       });
     } finally {
       setSubmitting(false);
@@ -330,6 +384,7 @@ export function ListingWorkflowView({
 
     setRetryingId(listing.id);
     setFeedback(null);
+    const nextRetryCount = (listing.retryCount || 0) + 1;
     try {
       const res = await apiRequest<{
         ok: boolean;
@@ -358,17 +413,18 @@ export function ListingWorkflowView({
           listingPrice: listing.listingPrice,
           listingStock: listing.listingStock,
           userConfirmed: true,
+          externalListingId: listing.externalListingId || undefined,
         },
       });
 
       await updateListingDocument(listing.id, {
         status: res.ok ? res.status : 'failed',
         isDemoMock: res.isDemoMock,
-        externalListingId: res.externalListingId || '',
-        externalListingUrl: res.externalListingUrl || '',
+        externalListingId: res.externalListingId || listing.externalListingId || '',
+        externalListingUrl: res.externalListingUrl || listing.externalListingUrl || '',
         errorMessage: res.ok ? '' : res.message,
-        retryCount: (listing.retryCount || 0) + 1,
-        publishedAt: res.ok ? new Date().toISOString() : '',
+        retryCount: nextRetryCount,
+        publishedAt: res.ok ? new Date().toISOString() : listing.publishedAt || '',
       });
 
       await logActivity(user.uid, {
@@ -381,9 +437,15 @@ export function ListingWorkflowView({
 
       setFeedback({ tone: res.ok ? 'success' : 'error', message: res.message });
     } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Retry failed.';
+      await updateListingDocument(listing.id, {
+        status: 'failed',
+        errorMessage,
+        retryCount: nextRetryCount,
+      }).catch(() => undefined);
       setFeedback({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Retry failed.',
+        message: errorMessage,
       });
     } finally {
       setRetryingId(null);
@@ -417,7 +479,7 @@ export function ListingWorkflowView({
         },
       });
       setFeedback({
-        tone: 'info',
+        tone: res.ok ? 'info' : 'error',
         message: `${listing.listingTitle} (${listing.externalListingId}): ${res.marketplaceStatus} — ${res.message}`,
       });
     } catch (err) {
@@ -696,6 +758,14 @@ export function ListingWorkflowView({
                 </div>
               )}
 
+              {existingListing && (
+                <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-900">
+                  Existing listing detected (
+                  <span className="font-mono">{existingListing.externalListingId}</span>). Submitting
+                  will update that listing instead of creating a duplicate.
+                </div>
+              )}
+
               {/* Explicit Confirmation Gate */}
               <label className="flex items-start gap-2.5 p-3 border border-slate-200 rounded-lg cursor-pointer">
                 <input
@@ -706,7 +776,8 @@ export function ListingWorkflowView({
                 />
                 <span className="text-xs text-slate-700 leading-relaxed">
                   I have reviewed the mapped category, required attributes, price, and inventory and
-                  confirm submission to <strong>{selectedStore.displayName}</strong>.
+                  confirm {existingListing ? 'updating the existing listing on' : 'submission to'}{' '}
+                  <strong>{selectedStore.displayName}</strong>.
                 </span>
               </label>
 
@@ -728,9 +799,13 @@ export function ListingWorkflowView({
                   <span>
                     {submitting
                       ? 'Submitting...'
-                      : selectedStore.mode === 'demo'
-                        ? 'Run Demo Publish'
-                        : 'Publish to Marketplace'}
+                      : existingListing
+                        ? selectedStore.mode === 'demo'
+                          ? 'Run Demo Update'
+                          : 'Update Existing Listing'
+                        : selectedStore.mode === 'demo'
+                          ? 'Run Demo Publish'
+                          : 'Publish to Marketplace'}
                   </span>
                 </button>
               </div>

@@ -1,8 +1,8 @@
-import { Layers, Lock, ShieldCheck, Sparkles, Store } from 'lucide-react';
+import { Layers, Lock, LogOut, ShieldAlert, ShieldCheck, Sparkles, Store } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
-export function AuthGate() {
-  const { signInWithGoogle, signingIn, authError } = useAuth();
+export function AuthGate({ unverifiedEmail }: { unverifiedEmail?: string }) {
+  const { signInWithGoogle, signingIn, authError, logout } = useAuth();
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] flex flex-col justify-center px-6 py-12">
@@ -69,30 +69,59 @@ export function AuthGate() {
         </div>
 
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-8 flex flex-col justify-center">
-          <h2 className="font-display text-xl font-semibold text-slate-900">Sign in to Workspace</h2>
-          <p className="mt-2 text-sm text-slate-600">
-            Authenticate with your Google account to isolate your stores, universal catalog, and
-            encrypted marketplace credentials.
-          </p>
+          {unverifiedEmail !== undefined ? (
+            <>
+              <div className="w-10 h-10 rounded-lg bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center mb-4">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <h2 className="font-display text-xl font-semibold text-slate-900">
+                Verified email required
+              </h2>
+              <p className="mt-2 text-sm text-slate-600 leading-relaxed">
+                {unverifiedEmail
+                  ? `Your account (${unverifiedEmail}) does not have a verified email address.`
+                  : 'Your signed-in account does not have a verified email address.'}{' '}
+                To keep frontend, Firestore rules, and backend credential vault policies aligned,
+                only verified email accounts can access this workspace.
+              </p>
+              <button
+                type="button"
+                onClick={() => void logout()}
+                className="mt-6 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Sign Out</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <h2 className="font-display text-xl font-semibold text-slate-900">Sign in to Workspace</h2>
+              <p className="mt-2 text-sm text-slate-600">
+                Authenticate with your Google account to isolate your stores, universal catalog, and
+                encrypted marketplace credentials.
+              </p>
 
-          {authError && (
-            <div className="mt-4 p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-700">
-              {authError}
-            </div>
+              {authError && (
+                <div className="mt-4 p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-700">
+                  {authError}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void signInWithGoogle()}
+                disabled={signingIn}
+                className="mt-6 w-full inline-flex items-center justify-center gap-2.5 px-4 py-2.5 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+              >
+                <span>{signingIn ? 'Signing in...' : 'Continue with Google'}</span>
+              </button>
+
+              <p className="mt-4 text-xs text-slate-500 leading-relaxed">
+                Protected by Firebase Authentication (verified email required) and strict
+                owner-scoped Firestore rules.
+              </p>
+            </>
           )}
-
-          <button
-            type="button"
-            onClick={() => void signInWithGoogle()}
-            disabled={signingIn}
-            className="mt-6 w-full inline-flex items-center justify-center gap-2.5 px-4 py-2.5 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
-          >
-            <span>{signingIn ? 'Signing in...' : 'Continue with Google'}</span>
-          </button>
-
-          <p className="mt-4 text-xs text-slate-500 leading-relaxed">
-            Protected by Firebase Authentication and strict owner-scoped Firestore rules.
-          </p>
         </div>
       </div>
     </div>

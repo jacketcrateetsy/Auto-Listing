@@ -161,10 +161,49 @@ export class CustomMarketplaceAdapter implements MarketplaceAdapter {
   }
 
   async uploadImages(ctx: AdapterContext, imageRefs: string[]): Promise<AdapterImageUploadResult> {
+    if (ctx.store.mode === 'demo') {
+      return {
+        ok: true,
+        isDemoMock: true,
+        uploadedUrls: imageRefs,
+      };
+    }
+    const httpsUrls: string[] = [];
+    const nonHttps: string[] = [];
+    for (const ref of imageRefs) {
+      if (ref.startsWith('https://')) {
+        httpsUrls.push(ref);
+      } else {
+        nonHttps.push(ref);
+      }
+    }
+    if (nonHttps.length > 0) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        uploadedUrls: [],
+        error:
+          'Custom Marketplace live adapter requires publicly reachable HTTPS image URLs (private /api/media/ paths cannot be uploaded automatically).',
+      };
+    }
     return {
       ok: true,
-      isDemoMock: ctx.store.mode === 'demo',
-      uploadedUrls: imageRefs,
+      isDemoMock: false,
+      uploadedUrls: httpsUrls,
+    };
+  }
+
+  private buildCustomBody(payload: AdapterListingPayload) {
+    return {
+      sku: payload.product.sku,
+      title: payload.listingTitle,
+      description: payload.product.description,
+      price: payload.listingPrice,
+      currency: payload.product.currency,
+      stockQuantity: payload.listingStock,
+      categoryId: payload.mappedCategoryId,
+      attributes: payload.mappedAttributes,
+      images: payload.uploadedImageUrls,
     };
   }
 
@@ -187,21 +226,11 @@ export class CustomMarketplaceAdapter implements MarketplaceAdapter {
       const res = await fetch(`${baseUrl.toString().replace(/\/$/, '')}/products`, {
         method: 'POST',
         headers: auth.headers,
-        body: JSON.stringify({
-          sku: payload.product.sku,
-          title: payload.listingTitle,
-          description: payload.product.description,
-          price: payload.listingPrice,
-          currency: payload.product.currency,
-          stockQuantity: payload.listingStock,
-          categoryId: payload.mappedCategoryId,
-          attributes: payload.mappedAttributes,
-          images: payload.uploadedImageUrls,
-        }),
+        body: JSON.stringify(this.buildCustomBody(payload)),
         redirect: 'error',
         signal: AbortSignal.timeout(12000),
       });
-      const json = (await res.json().catch(() => ({}))) as { id?: string; url?: string; message?: string };
+      const json = (await res.json().catch(() => ({}))) as { id?: string | number; url?: string; message?: string };
       if (!res.ok) {
         return {
           ok: false,
@@ -210,12 +239,25 @@ export class CustomMarketplaceAdapter implements MarketplaceAdapter {
           message: json.message || `Custom API returned HTTP ${res.status}.`,
         };
       }
+      const createdId =
+        json.id !== undefined && json.id !== null && String(json.id).trim() !== ''
+          ? String(json.id).trim()
+          : '';
+      if (!createdId) {
+        return {
+          ok: false,
+          isDemoMock: false,
+          status: 'failed',
+          message: 'Unverified Custom API response: missing listing id. Check target marketplace before retrying.',
+          rawSummary: { unverified: true },
+        };
+      }
       return {
         ok: true,
         isDemoMock: false,
         status: 'published',
-        externalListingId: json.id || `CST-${Date.now()}`,
-        externalListingUrl: json.url || `${baseUrl.origin}/products/${json.id || payload.product.sku}`,
+        externalListingId: createdId,
+        externalListingUrl: json.url || `${baseUrl.origin}/products/${encodeURIComponent(createdId)}`,
         message: 'Published to Custom Marketplace API.',
       };
     } catch (err) {
@@ -239,7 +281,55 @@ export class CustomMarketplaceAdapter implements MarketplaceAdapter {
         message: 'DEMO MODE SIMULATION: Simulated Custom API product update executed locally.',
       };
     }
-    return this.createProduct(ctx, payload);
+    const cleanId = (externalListingId || '').trim();
+    if (!cleanId) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        status: 'failed',
+        message: 'Cannot update Custom API listing: missing externalListingId. Refusing to create a duplicate.',
+      };
+    }
+    try {
+      const baseUrl = await assertSafeExternalUrl(ctx.store.apiBaseUrl);
+      const auth = this.authenticate(ctx);
+      const res = await fetch(
+        `${baseUrl.toString().replace(/\/$/, '')}/products/${encodeURIComponent(cleanId)}`,
+        {
+          method: 'PUT',
+          headers: auth.headers,
+          body: JSON.stringify(this.buildCustomBody(payload)),
+          redirect: 'error',
+          signal: AbortSignal.timeout(12000),
+        }
+      );
+      const json = (await res.json().catch(() => ({}))) as { id?: string | number; url?: string; message?: string };
+      if (!res.ok) {
+        return {
+          ok: false,
+          isDemoMock: false,
+          status: 'failed',
+          externalListingId: cleanId,
+          message: json.message || `Custom API update returned HTTP ${res.status}.`,
+        };
+      }
+      return {
+        ok: true,
+        isDemoMock: false,
+        status: 'published',
+        externalListingId: cleanId,
+        externalListingUrl: json.url || `${baseUrl.origin}/products/${encodeURIComponent(cleanId)}`,
+        message: 'Updated existing listing in Custom Marketplace API.',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        status: 'failed',
+        externalListingId: cleanId,
+        message: err instanceof Error ? err.message : 'Custom API update failed.',
+      };
+    }
   }
 
   async fetchListingStatus(ctx: AdapterContext, externalListingId: string): Promise<AdapterListingStatusResult> {
@@ -270,16 +360,26 @@ export class CustomMarketplaceAdapter implements MarketplaceAdapter {
           ok: false,
           isDemoMock: false,
           externalListingId,
-          marketplaceStatus: `HTTP ${res.status}`,
+          marketplaceStatus: 'Unverified',
           message: `Custom Marketplace status check returned HTTP ${res.status}.`,
         };
       }
       const data = (await res.json().catch(() => ({}))) as { status?: string };
+      const statusText = typeof data.status === 'string' ? data.status.trim() : '';
+      if (!statusText) {
+        return {
+          ok: false,
+          isDemoMock: false,
+          externalListingId,
+          marketplaceStatus: 'Unverified',
+          message: 'Custom Marketplace response did not include a listing status.',
+        };
+      }
       return {
         ok: true,
         isDemoMock: false,
         externalListingId,
-        marketplaceStatus: data.status || 'Active',
+        marketplaceStatus: statusText,
         message: 'Fetched live listing status from Custom Marketplace API.',
       };
     } catch (err) {
@@ -287,7 +387,7 @@ export class CustomMarketplaceAdapter implements MarketplaceAdapter {
         ok: false,
         isDemoMock: false,
         externalListingId,
-        marketplaceStatus: 'Error',
+        marketplaceStatus: 'Unverified',
         message: err instanceof Error ? err.message : 'Failed to fetch live Custom Marketplace status.',
       };
     }

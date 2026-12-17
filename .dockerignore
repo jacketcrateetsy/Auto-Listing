@@ -1,0 +1,15 @@
+node_modules
+dist
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+.server-uploads
+.server-vault
+tests
+firestore.rules.test.ts
+*.log
+walkthrough.md
+security_spec.md
+README.md

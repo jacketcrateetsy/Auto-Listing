@@ -153,11 +153,62 @@ export class ShopifyAdapter implements MarketplaceAdapter {
   }
 
   async uploadImages(ctx: AdapterContext, imageRefs: string[]): Promise<AdapterImageUploadResult> {
+    if (ctx.store.mode === 'demo') {
+      return {
+        ok: true,
+        isDemoMock: true,
+        uploadedUrls: imageRefs,
+      };
+    }
+    const httpsUrls: string[] = [];
+    const localRefs: string[] = [];
+    for (const ref of imageRefs) {
+      if (ref.startsWith('https://')) {
+        httpsUrls.push(ref);
+      } else if (ref.startsWith('/api/media/')) {
+        localRefs.push(ref);
+      }
+    }
+    if (localRefs.length > 0) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        uploadedUrls: [],
+        error:
+          'Shopify live adapter requires publicly reachable HTTPS image URLs (private /api/media/ uploads cannot be fetched by Shopify).',
+      };
+    }
     return {
       ok: true,
-      isDemoMock: ctx.store.mode === 'demo',
-      uploadedUrls: imageRefs,
+      isDemoMock: false,
+      uploadedUrls: httpsUrls,
     };
+  }
+
+  private buildShopifyProductBody(payload: AdapterListingPayload, existingId?: string) {
+    const product: Record<string, unknown> = {
+      ...(existingId ? { id: Number(existingId) || existingId } : {}),
+      title: payload.listingTitle,
+      body_html: payload.product.description,
+      vendor: String(payload.mappedAttributes.vendor || payload.product.brand || ''),
+      product_type: String(payload.mappedAttributes.product_type || payload.mappedCategoryName || ''),
+      tags: String(payload.mappedAttributes.tags || ''),
+      variants: [
+        {
+          sku: payload.product.sku,
+          price: String(payload.listingPrice),
+          inventory_management: 'shopify',
+          inventory_quantity: payload.listingStock,
+          weight: payload.product.weight || 0,
+          weight_unit: 'kg',
+        },
+      ],
+      images: payload.uploadedImageUrls.filter((u) => u.startsWith('https://')).map((src) => ({ src })),
+    };
+    if (!existingId) {
+      product.status = 'active';
+    }
+    return { product };
   }
 
   async createProduct(ctx: AdapterContext, payload: AdapterListingPayload): Promise<AdapterPublishResult> {
@@ -173,30 +224,19 @@ export class ShopifyAdapter implements MarketplaceAdapter {
       };
     }
 
+    if (!ctx.secrets.accessToken) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        status: 'failed',
+        message: 'Live Shopify publishing requires an Admin API Access Token.',
+      };
+    }
+
     try {
       const baseUrl = await assertSafeExternalUrl(ctx.store.apiBaseUrl);
       const auth = this.authenticate(ctx);
-      const body = {
-        product: {
-          title: payload.listingTitle,
-          body_html: payload.product.description,
-          vendor: String(payload.mappedAttributes.vendor || payload.product.brand || ''),
-          product_type: String(payload.mappedAttributes.product_type || payload.mappedCategoryName || ''),
-          tags: String(payload.mappedAttributes.tags || ''),
-          status: 'active',
-          variants: [
-            {
-              sku: payload.product.sku,
-              price: String(payload.listingPrice),
-              inventory_management: 'shopify',
-              inventory_quantity: payload.listingStock,
-              weight: payload.product.weight || 0,
-              weight_unit: 'kg',
-            },
-          ],
-          images: payload.uploadedImageUrls.filter((u) => u.startsWith('https://')).map((src) => ({ src })),
-        },
-      };
+      const body = this.buildShopifyProductBody(payload);
 
       const res = await fetch(`${baseUrl.toString().replace(/\/$/, '')}/products.json`, {
         method: 'POST',
@@ -214,7 +254,7 @@ export class ShopifyAdapter implements MarketplaceAdapter {
           ok: false,
           isDemoMock: false,
           status: 'failed',
-          message: `Shopify error (HTTP ${res.status}): ${JSON.stringify(json.errors || 'Failed to create product.')}`,
+          message: `Shopify error (HTTP ${res.status}): ${JSON.stringify(json.errors || 'Missing product.id in response.')}`,
         };
       }
       const shopOrigin = baseUrl.origin;
@@ -247,7 +287,68 @@ export class ShopifyAdapter implements MarketplaceAdapter {
         message: 'DEMO MODE SIMULATION: Simulated Shopify product update executed locally.',
       };
     }
-    return this.createProduct(ctx, payload);
+    const cleanId = (externalListingId || '').trim();
+    if (!cleanId) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        status: 'failed',
+        message: 'Cannot update Shopify product: missing externalListingId. Refusing to create a duplicate.',
+      };
+    }
+    if (!ctx.secrets.accessToken) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        status: 'failed',
+        externalListingId: cleanId,
+        message: 'Live Shopify update requires an Admin API Access Token.',
+      };
+    }
+    try {
+      const baseUrl = await assertSafeExternalUrl(ctx.store.apiBaseUrl);
+      const auth = this.authenticate(ctx);
+      const body = this.buildShopifyProductBody(payload, cleanId);
+      const res = await fetch(
+        `${baseUrl.toString().replace(/\/$/, '')}/products/${encodeURIComponent(cleanId)}.json`,
+        {
+          method: 'PUT',
+          headers: auth.headers,
+          body: JSON.stringify(body),
+          redirect: 'error',
+          signal: AbortSignal.timeout(12000),
+        }
+      );
+      const json = (await res.json().catch(() => ({}))) as {
+        product?: { id?: number; handle?: string };
+        errors?: unknown;
+      };
+      if (!res.ok || !json.product?.id) {
+        return {
+          ok: false,
+          isDemoMock: false,
+          status: 'failed',
+          externalListingId: cleanId,
+          message: `Shopify update error (HTTP ${res.status}): ${JSON.stringify(json.errors || 'Unverified update response.')}`,
+        };
+      }
+      return {
+        ok: true,
+        isDemoMock: false,
+        status: 'published',
+        externalListingId: String(json.product.id),
+        externalListingUrl: `${baseUrl.origin}/products/${json.product.handle || json.product.id}`,
+        message: 'Updated existing product in Shopify Admin API.',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        status: 'failed',
+        externalListingId: cleanId,
+        message: err instanceof Error ? err.message : 'Shopify update request failed.',
+      };
+    }
   }
 
   async fetchListingStatus(ctx: AdapterContext, externalListingId: string): Promise<AdapterListingStatusResult> {
@@ -288,16 +389,26 @@ export class ShopifyAdapter implements MarketplaceAdapter {
           ok: false,
           isDemoMock: false,
           externalListingId,
-          marketplaceStatus: `HTTP ${res.status}`,
+          marketplaceStatus: 'Unverified',
           message: `Shopify status lookup returned HTTP ${res.status}.`,
         };
       }
       const data = (await res.json().catch(() => ({}))) as { product?: { status?: string } };
+      const statusText = typeof data.product?.status === 'string' ? data.product.status.trim() : '';
+      if (!statusText) {
+        return {
+          ok: false,
+          isDemoMock: false,
+          externalListingId,
+          marketplaceStatus: 'Unverified',
+          message: 'Shopify response did not include a product status.',
+        };
+      }
       return {
         ok: true,
         isDemoMock: false,
         externalListingId,
-        marketplaceStatus: data.product?.status || 'active',
+        marketplaceStatus: statusText,
         message: 'Fetched live product status from Shopify Admin API.',
       };
     } catch (err) {
@@ -305,7 +416,7 @@ export class ShopifyAdapter implements MarketplaceAdapter {
         ok: false,
         isDemoMock: false,
         externalListingId,
-        marketplaceStatus: 'Error',
+        marketplaceStatus: 'Unverified',
         message: err instanceof Error ? err.message : 'Failed to fetch live Shopify status.',
       };
     }

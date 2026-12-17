@@ -43,6 +43,7 @@ export interface AdapterImageUploadResult {
   ok: boolean;
   isDemoMock: boolean;
   uploadedUrls: string[];
+  error?: string;
   warnings?: string[];
 }
 
@@ -99,7 +100,11 @@ export interface AdapterCapabilities {
 
 export interface MarketplaceAdapter {
   readonly capabilities: AdapterCapabilities;
-  authenticate(ctx: AdapterContext, endpointPath?: string): AdapterAuthResult;
+  authenticate(
+    ctx: AdapterContext,
+    endpointPath?: string,
+    businessParams?: Record<string, string>
+  ): AdapterAuthResult;
   testConnection(ctx: AdapterContext): Promise<AdapterTestResult>;
   refreshToken(ctx: AdapterContext): Promise<AdapterTokenRefreshResult>;
   fetchCategories(ctx: AdapterContext, query?: string): Promise<{ isDemoMock: boolean; categories: MarketplaceCategory[] }>;

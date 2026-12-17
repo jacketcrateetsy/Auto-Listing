@@ -62,9 +62,10 @@ function WorkspaceShell() {
   const [appSettings, setAppSettings] = useState<ApplicationSettings | null>(null);
 
   const uid = user?.uid;
+  const isVerified = Boolean(user?.email && user?.emailVerified);
 
   useEffect(() => {
-    if (!authReady || !uid) {
+    if (!authReady || !uid || !isVerified) {
       setStores([]);
       setProducts([]);
       setListings([]);
@@ -89,7 +90,7 @@ function WorkspaceShell() {
       unsubActivities();
       unsubSettings();
     };
-  }, [authReady, uid]);
+  }, [authReady, uid, isVerified]);
 
   if (!authReady) {
     return (
@@ -99,8 +100,8 @@ function WorkspaceShell() {
     );
   }
 
-  if (!user) {
-    return <AuthGate />;
+  if (!user || !isVerified) {
+    return <AuthGate unverifiedEmail={user ? user.email || '' : undefined} />;
   }
 
   const activeItem = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];

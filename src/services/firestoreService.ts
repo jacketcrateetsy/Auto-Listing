@@ -111,9 +111,17 @@ export async function updateStoreDocument(
   updates: Partial<Omit<StoreConnection, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>>
 ): Promise<void> {
   const ref = doc(db, 'stores', storeId);
+  const sanitized: Record<string, unknown> = { ...updates };
+  if (typeof updates.displayName === 'string') sanitized.displayName = updates.displayName.slice(0, 120);
+  if (typeof updates.apiBaseUrl === 'string') sanitized.apiBaseUrl = updates.apiBaseUrl.slice(0, 500);
+  if (typeof updates.appKey === 'string') sanitized.appKey = updates.appKey.slice(0, 200);
+  if (typeof updates.accountIdentifier === 'string') sanitized.accountIdentifier = updates.accountIdentifier.slice(0, 200);
+  if (typeof updates.secretFingerprint === 'string') sanitized.secretFingerprint = updates.secretFingerprint.slice(0, 32);
+  if (typeof updates.lastTestedAt === 'string') sanitized.lastTestedAt = updates.lastTestedAt.slice(0, 64);
+  if (typeof updates.lastTestMessage === 'string') sanitized.lastTestMessage = updates.lastTestMessage.slice(0, 300);
   try {
     await updateDoc(ref, {
-      ...updates,
+      ...sanitized,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -246,9 +254,24 @@ export async function updateListingDocument(
   updates: Partial<Omit<MarketplaceListing, 'id' | 'ownerId' | 'productId' | 'storeId' | 'createdAt' | 'updatedAt'>>
 ): Promise<void> {
   const ref = doc(db, 'listings', listingId);
+  const sanitized: Record<string, unknown> = { ...updates };
+  if (typeof updates.mappedCategoryId === 'string') sanitized.mappedCategoryId = updates.mappedCategoryId.slice(0, 120);
+  if (typeof updates.mappedCategoryName === 'string') sanitized.mappedCategoryName = updates.mappedCategoryName.slice(0, 200);
+  if (typeof updates.listingTitle === 'string') sanitized.listingTitle = updates.listingTitle.slice(0, 250);
+  if (typeof updates.externalListingId === 'string') sanitized.externalListingId = updates.externalListingId.slice(0, 200);
+  if (typeof updates.externalListingUrl === 'string') sanitized.externalListingUrl = updates.externalListingUrl.slice(0, 500);
+  if (typeof updates.errorMessage === 'string') sanitized.errorMessage = updates.errorMessage.slice(0, 1000);
+  if (typeof updates.publishedAt === 'string') sanitized.publishedAt = updates.publishedAt.slice(0, 64);
+  if (updates.listingPrice !== undefined) sanitized.listingPrice = Math.max(0, Number(updates.listingPrice) || 0);
+  if (updates.listingStock !== undefined) {
+    sanitized.listingStock = Math.max(0, Math.floor(Number(updates.listingStock) || 0));
+  }
+  if (updates.retryCount !== undefined) {
+    sanitized.retryCount = Math.max(0, Math.floor(Number(updates.retryCount) || 0));
+  }
   try {
     await updateDoc(ref, {
-      ...updates,
+      ...sanitized,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -295,9 +318,11 @@ export async function updateBulkJobDocument(
   updates: Partial<Pick<BulkListingJob, 'completedItems' | 'failedItems' | 'status' | 'failures'>>
 ): Promise<void> {
   const ref = doc(db, 'bulkJobs', jobId);
+  const sanitized: Record<string, unknown> = { ...updates };
+  if (Array.isArray(updates.failures)) sanitized.failures = updates.failures.slice(0, 50);
   try {
     await updateDoc(ref, {
-      ...updates,
+      ...sanitized,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {

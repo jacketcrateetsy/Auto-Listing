@@ -336,6 +336,93 @@ export function AiProductGeneratorView({
     setSavedNotice(null);
   };
 
+  const runProductAnalysis = async (
+    urlsToAnalyze: string[],
+    currentAltTexts: string[],
+    source: 'auto' | 'manual'
+  ) => {
+    if (!user) return;
+    setAnalyzing(true);
+    setError(null);
+    setSavedNotice(null);
+    setConfirmedAccurate(false);
+
+    try {
+      const result = await apiRequest<AiGeneratedProductAnalysis>('/api/ai/analyze-product', {
+        method: 'POST',
+        body: {
+          imageRefs: urlsToAnalyze,
+          productTitleHint: productTitleHint.trim() || (source === 'manual' ? title.trim() : ''),
+          rawSupplierInfo: rawSupplierInfo.trim(),
+          userNotes: userNotes.trim(),
+          brandHint: brandHint.trim(),
+          condition: condition.trim(),
+          sku: sku.trim(),
+          price: price !== '' ? Number(price) : undefined,
+          cost: cost !== '' ? Number(cost) : undefined,
+          stockQuantity: stockQuantity !== '' ? Number(stockQuantity) : undefined,
+          currency,
+          language: effectiveLanguage,
+          storeId: selectedStore?.id || undefined,
+        },
+      });
+
+      setTitle(result.title);
+      setProductTitleHint(result.title);
+      setSeoDescription(result.seoDescription);
+      setSuggestedCategory(result.suggestedCategory);
+      setKeyFeaturesText(result.keyFeatures.join('\n'));
+      setHighlightsText(result.highlights.join('\n'));
+      setKeywordsText(result.searchKeywords.join(', '));
+      setVisibleCharacteristicsText((result.visibleCharacteristics || []).join('\n'));
+      setSpecs(result.specifications);
+      setMissingQuestions(result.missingInfoQuestions);
+      setMissingAnswers({});
+
+      if (urlsToAnalyze.length > 0) {
+        setImageAltTexts(
+          urlsToAnalyze.map((_, idx) => result.imageAltTexts?.[idx] || currentAltTexts[idx] || '')
+        );
+      }
+
+      if (result.marketplaceAdaptation) {
+        setMarketplaceAdaptation(result.marketplaceAdaptation);
+        setAdaptedBulletsText((result.marketplaceAdaptation.adaptedBullets || []).join('\n'));
+        setAdaptedTagsText((result.marketplaceAdaptation.adaptedTags || []).join(', '));
+      }
+
+      setRightTab('editor');
+      setSavedNotice({
+        message:
+          source === 'auto'
+            ? 'Image uploaded and analyzed successfully. Review the generated title, description, and specs below, then save to catalog.'
+            : `AI Analysis Complete. Generated title, description, visible characteristics, and alt text from ${urlsToAnalyze.length > 0 ? `${urlsToAnalyze.length} image(s)` : 'product details'}. Review and confirm below.`,
+        productId: '',
+      });
+
+      await logActivity(user.uid, {
+        action:
+          source === 'auto'
+            ? 'Generated AI Product Listing via Auto-Upload'
+            : 'Generated AI Product Listing',
+        entityType: 'ai',
+        entityName: result.title,
+        status: 'info',
+        details: `Language: ${effectiveLanguage}. Store: ${selectedStore ? selectedStore.displayName : 'Universal'}. Analyzed ${urlsToAnalyze.length} image(s); flagged ${result.missingInfoQuestions.length} confirmation item(s).`,
+      });
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : source === 'auto'
+            ? 'AI image analysis failed.'
+            : 'Gemini AI product analysis failed.'
+      );
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
   const handleFilesSelected = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setUploading(true);
@@ -351,79 +438,13 @@ export function AiProductGeneratorView({
         });
         nextUrls.push(res.url);
       }
-      setImageUrls((prev) => [...prev, ...nextUrls].slice(0, 6));
-      setImageAltTexts((prev) => [
-        ...prev,
-        ...nextUrls.map(() => ''),
-      ].slice(0, 6));
-
-      // Auto-trigger AI analysis right after image upload so it generates data instantly
       const combinedUrls = [...imageUrls, ...nextUrls].slice(0, 6);
-      if (user && combinedUrls.length > 0) {
-        setAnalyzing(true);
-        setError(null);
-        setSavedNotice(null);
-        setConfirmedAccurate(false);
-        try {
-          const result = await apiRequest<AiGeneratedProductAnalysis>('/api/ai/analyze-product', {
-            method: 'POST',
-            body: {
-              imageRefs: combinedUrls,
-              productTitleHint: productTitleHint.trim(),
-              rawSupplierInfo: rawSupplierInfo.trim(),
-              userNotes: userNotes.trim(),
-              brandHint: brandHint.trim(),
-              condition: condition.trim(),
-              sku: sku.trim(),
-              price: price !== '' ? Number(price) : undefined,
-              cost: cost !== '' ? Number(cost) : undefined,
-              stockQuantity: stockQuantity !== '' ? Number(stockQuantity) : undefined,
-              currency,
-              language: effectiveLanguage,
-              storeId: selectedStore?.id || undefined,
-            },
-          });
+      const combinedAlts = [...imageAltTexts, ...nextUrls.map(() => '')].slice(0, 6);
+      setImageUrls(combinedUrls);
+      setImageAltTexts(combinedAlts);
 
-          setTitle(result.title);
-          setProductTitleHint(result.title);
-          setSeoDescription(result.seoDescription);
-          setSuggestedCategory(result.suggestedCategory);
-          setKeyFeaturesText(result.keyFeatures.join('\n'));
-          setHighlightsText(result.highlights.join('\n'));
-          setKeywordsText(result.searchKeywords.join(', '));
-          setVisibleCharacteristicsText((result.visibleCharacteristics || []).join('\n'));
-          setSpecs(result.specifications);
-          setMissingQuestions(result.missingInfoQuestions);
-          setMissingAnswers({});
-
-          setImageAltTexts(
-            combinedUrls.map((_, idx) => result.imageAltTexts?.[idx] || imageAltTexts[idx] || '')
-          );
-
-          if (result.marketplaceAdaptation) {
-            setMarketplaceAdaptation(result.marketplaceAdaptation);
-            setAdaptedBulletsText((result.marketplaceAdaptation.adaptedBullets || []).join('\n'));
-            setAdaptedTagsText((result.marketplaceAdaptation.adaptedTags || []).join(', '));
-          }
-
-          setRightTab('editor');
-          setSavedNotice({
-            message: `Image uploaded and analyzed successfully! AI generated title, description, and specs below.`,
-            productId: '',
-          });
-
-          await logActivity(user.uid, {
-            action: 'Generated AI Product Listing via Auto-Upload',
-            entityType: 'ai',
-            entityName: result.title,
-            status: 'info',
-            details: `Analyzed ${combinedUrls.length} image(s) automatically on upload.`,
-          });
-        } catch (err) {
-          setError(err instanceof Error ? err.message : 'AI image analysis failed.');
-        } finally {
-          setAnalyzing(false);
-        }
+      if (user && nextUrls.length > 0 && combinedUrls.length > 0) {
+        await runProductAnalysis(combinedUrls, combinedAlts, 'auto');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to upload product images.');
@@ -466,74 +487,7 @@ export function AiProductGeneratorView({
       );
       return;
     }
-
-    setAnalyzing(true);
-    setError(null);
-    setSavedNotice(null);
-    setConfirmedAccurate(false);
-
-    try {
-      const result = await apiRequest<AiGeneratedProductAnalysis>('/api/ai/analyze-product', {
-        method: 'POST',
-        body: {
-          imageRefs: imageUrls,
-          productTitleHint: productTitleHint.trim() || title.trim(),
-          rawSupplierInfo: rawSupplierInfo.trim(),
-          userNotes: userNotes.trim(),
-          brandHint: brandHint.trim(),
-          condition: condition.trim(),
-          sku: sku.trim(),
-          price: price !== '' ? Number(price) : undefined,
-          cost: cost !== '' ? Number(cost) : undefined,
-          stockQuantity: stockQuantity !== '' ? Number(stockQuantity) : undefined,
-          currency,
-          language: effectiveLanguage,
-          storeId: selectedStore?.id || undefined,
-        },
-      });
-
-      setTitle(result.title);
-      setProductTitleHint(result.title);
-      setSeoDescription(result.seoDescription);
-      setSuggestedCategory(result.suggestedCategory);
-      setKeyFeaturesText(result.keyFeatures.join('\n'));
-      setHighlightsText(result.highlights.join('\n'));
-      setKeywordsText(result.searchKeywords.join(', '));
-      setVisibleCharacteristicsText((result.visibleCharacteristics || []).join('\n'));
-      setSpecs(result.specifications);
-      setMissingQuestions(result.missingInfoQuestions);
-      setMissingAnswers({});
-
-      if (imageUrls.length > 0) {
-        setImageAltTexts(
-          imageUrls.map((_, idx) => result.imageAltTexts?.[idx] || imageAltTexts[idx] || '')
-        );
-      }
-
-      if (result.marketplaceAdaptation) {
-        setMarketplaceAdaptation(result.marketplaceAdaptation);
-        setAdaptedBulletsText((result.marketplaceAdaptation.adaptedBullets || []).join('\n'));
-        setAdaptedTagsText((result.marketplaceAdaptation.adaptedTags || []).join(', '));
-      }
-
-      setRightTab('editor');
-      setSavedNotice({
-        message: `AI Analysis Complete! Generated title, description, visible characteristics, and alt text from ${imageUrls.length > 0 ? `${imageUrls.length} image(s)` : 'product details'}. Review and confirm below.`,
-        productId: '',
-      });
-
-      await logActivity(user.uid, {
-        action: 'Generated AI Product Listing',
-        entityType: 'ai',
-        entityName: result.title,
-        status: 'info',
-        details: `Language: ${effectiveLanguage}. Store: ${selectedStore ? selectedStore.displayName : 'Universal'}. Analyzed ${imageUrls.length} image(s); flagged ${result.missingInfoQuestions.length} confirmation item(s).`,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gemini AI product analysis failed.');
-    } finally {
-      setAnalyzing(false);
-    }
+    await runProductAnalysis(imageUrls, imageAltTexts, 'manual');
   };
 
   const handleAdaptForStore = async () => {
@@ -906,14 +860,16 @@ export function AiProductGeneratorView({
             >
               View Universal Catalog
             </button>
-            <button
-              type="button"
-              onClick={() => onOpenListingWorkflow(savedNotice.productId)}
-              className="inline-flex items-center gap-1 font-semibold text-emerald-900 underline whitespace-nowrap cursor-pointer"
-            >
-              <span>Open in Listing Workflow</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
+            {savedNotice.productId && (
+              <button
+                type="button"
+                onClick={() => onOpenListingWorkflow(savedNotice.productId)}
+                className="inline-flex items-center gap-1 font-semibold text-emerald-900 underline whitespace-nowrap cursor-pointer"
+              >
+                <span>Open in Listing Workflow</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1142,7 +1098,11 @@ export function AiProductGeneratorView({
                 accept="image/jpeg,image/png,image/webp,image/gif"
                 multiple
                 disabled={uploading || imageUrls.length >= 6}
-                onChange={(e) => void handleFilesSelected(e.target.files)}
+                onChange={(e) => {
+                  const selected = e.target.files;
+                  e.target.value = '';
+                  void handleFilesSelected(selected);
+                }}
                 className="hidden"
               />
               <ImagePlus className="w-6 h-6 text-slate-400 mx-auto" />

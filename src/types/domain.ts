@@ -74,6 +74,12 @@ export interface VaultHealthSummary {
   keyFormat: 'hex-256' | 'passphrase-scrypt' | 'dev-preview-fallback' | 'invalid';
   environment: string;
   validationMessage: string;
+  mediaStorage?: {
+    backend: 'local' | 'gcs';
+    persistent: boolean;
+    bucketConfigured: boolean;
+    warning?: string;
+  };
 }
 
 export interface ProductDimensions {

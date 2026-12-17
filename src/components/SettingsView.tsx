@@ -239,7 +239,23 @@ export function SettingsView({ settings }: SettingsViewProps) {
                     {vaultHealth.keyFormat} ({vaultHealth.environment})
                   </span>
                 </div>
+                {vaultHealth.mediaStorage && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Media Storage</span>
+                    <span className="font-mono text-slate-800">
+                      {vaultHealth.mediaStorage.backend === 'gcs'
+                        ? 'gcs (persistent)'
+                        : 'local (ephemeral on Cloud Run)'}
+                    </span>
+                  </div>
+                )}
               </div>
+
+              {vaultHealth.mediaStorage?.warning && (
+                <div className="p-2.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 leading-relaxed">
+                  {vaultHealth.mediaStorage.warning}
+                </div>
+              )}
 
               <p className="text-slate-600 leading-relaxed">{vaultHealth.validationMessage}</p>
 

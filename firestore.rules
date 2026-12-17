@@ -12,10 +12,10 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() && (
-        request.auth.token.email_verified == true ||
-        request.auth.token.firebase.sign_in_provider == 'google.com'
-      );
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.size() > 0
+        && request.auth.token.email_verified == true;
     }
 
     function isValidId(id) {
@@ -37,7 +37,7 @@ service cloud.firestore {
           && data.updatedAt is timestamp;
       }
 
-      allow get: if isValidId(userId) && isSignedIn() && request.auth.uid == userId;
+      allow get: if isValidId(userId) && isVerifiedUser() && request.auth.uid == userId;
       allow list: if false;
       allow create: if isValidId(userId)
         && isVerifiedUser()
@@ -80,7 +80,7 @@ service cloud.firestore {
           && data.updatedAt is timestamp;
       }
 
-      allow get: if isValidId(userId) && isSignedIn() && request.auth.uid == userId;
+      allow get: if isValidId(userId) && isVerifiedUser() && request.auth.uid == userId;
       allow list: if false;
       allow create: if isValidId(userId)
         && isVerifiedUser()
@@ -141,8 +141,8 @@ service cloud.firestore {
           && data.updatedAt is timestamp;
       }
 
-      allow get: if isValidId(storeId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
-      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow get: if isValidId(storeId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
       allow create: if isValidId(storeId)
         && isVerifiedUser()
         && isValidStoreConnection(request.resource.data)
@@ -175,7 +175,7 @@ service cloud.firestore {
             ])
           )
         );
-      allow delete: if isValidId(storeId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow delete: if isValidId(storeId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
     }
 
     // 4. Encrypted Credentials (AES-256-GCM ciphertext only; encrypted/decrypted exclusively on backend)
@@ -207,13 +207,22 @@ service cloud.firestore {
           && data.updatedAt is timestamp;
       }
 
-      allow get: if isValidId(storeId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
-      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow get: if isValidId(storeId)
+        && isVerifiedUser()
+        && (
+          (resource != null && resource.data.ownerId == request.auth.uid)
+          || (
+            resource == null
+            && exists(/databases/$(database)/documents/stores/$(storeId))
+            && get(/databases/$(database)/documents/stores/$(storeId)).data.ownerId == request.auth.uid
+          )
+        );
+      allow list: if false;
       allow create: if isValidId(storeId)
         && isVerifiedUser()
         && isValidEncryptedCredential(request.resource.data)
-        && (!exists(/databases/$(database)/documents/stores/$(storeId))
-          || get(/databases/$(database)/documents/stores/$(storeId)).data.ownerId == request.auth.uid)
+        && exists(/databases/$(database)/documents/stores/$(storeId))
+        && get(/databases/$(database)/documents/stores/$(storeId)).data.ownerId == request.auth.uid
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time;
       allow update: if isValidId(storeId)
@@ -228,7 +237,10 @@ service cloud.firestore {
           'algorithm', 'keyVersion', 'iv', 'authTag', 'ciphertext',
           'hasAppSecret', 'hasAccessToken', 'hasRefreshToken', 'secretFingerprint', 'updatedAt'
         ]);
-      allow delete: if isValidId(storeId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow delete: if isValidId(storeId)
+        && isVerifiedUser()
+        && resource != null
+        && resource.data.ownerId == request.auth.uid;
     }
 
     // 5. Universal Products
@@ -268,8 +280,8 @@ service cloud.firestore {
           && data.updatedAt is timestamp;
       }
 
-      allow get: if isValidId(productId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
-      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow get: if isValidId(productId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
       allow create: if isValidId(productId)
         && isVerifiedUser()
         && isValidUniversalProduct(request.resource.data)
@@ -340,8 +352,8 @@ service cloud.firestore {
           && data.updatedAt is timestamp;
       }
 
-      allow get: if isValidId(listingId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
-      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow get: if isValidId(listingId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
       allow create: if isValidId(listingId)
         && isVerifiedUser()
         && isValidMarketplaceListing(request.resource.data)
@@ -401,8 +413,8 @@ service cloud.firestore {
           && data.updatedAt is timestamp;
       }
 
-      allow get: if isValidId(jobId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
-      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow get: if isValidId(jobId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
       allow create: if isValidId(jobId)
         && isVerifiedUser()
         && isValidBulkListingJob(request.resource.data)
@@ -441,8 +453,8 @@ service cloud.firestore {
           && data.createdAt is timestamp;
       }
 
-      allow get: if isValidId(activityId) && isSignedIn() && resource.data.ownerId == request.auth.uid;
-      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow get: if isValidId(activityId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
       allow create: if isValidId(activityId)
         && isVerifiedUser()
         && isValidActivityLog(request.resource.data)

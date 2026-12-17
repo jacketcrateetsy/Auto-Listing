@@ -1,0 +1,527 @@
+import { parseMediaRef, parseOwnedMediaRef } from './mediaStorage.ts';
+
+export const MAX_ANALYZE_IMAGES = 6;
+export const MAX_BULK_ENRICH_ITEMS = 20;
+export const BULK_ITEM_TIMEOUT_MS = 20_000;
+export const BULK_TOTAL_BUDGET_MS = 120_000;
+
+export interface ValidationFailure {
+  ok: false;
+  status: number;
+  error: string;
+}
+
+export interface ValidationSuccess<T> {
+  ok: true;
+  value: T;
+}
+
+export type ValidationResult<T> = ValidationSuccess<T> | ValidationFailure;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readOptionalString(
+  obj: Record<string, unknown>,
+  key: string,
+  maxLen: number
+): ValidationResult<string | undefined> {
+  const val = obj[key];
+  if (val === undefined || val === null) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof val !== 'string') {
+    return { ok: false, status: 400, error: `Field "${key}" must be a string.` };
+  }
+  if (val.length > maxLen) {
+    return { ok: false, status: 400, error: `Field "${key}" exceeds maximum length of ${maxLen} characters.` };
+  }
+  return { ok: true, value: val };
+}
+
+function readOptionalFiniteNumber(
+  obj: Record<string, unknown>,
+  key: string,
+  min = 0
+): ValidationResult<number | undefined> {
+  const val = obj[key];
+  if (val === undefined || val === null) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    return { ok: false, status: 400, error: `Field "${key}" must be a finite number.` };
+  }
+  if (val < min) {
+    return { ok: false, status: 400, error: `Field "${key}" must be at least ${min}.` };
+  }
+  return { ok: true, value: val };
+}
+
+function readOptionalStringArray(
+  obj: Record<string, unknown>,
+  key: string,
+  maxItems: number,
+  maxItemLen: number
+): ValidationResult<string[]> {
+  const val = obj[key];
+  if (val === undefined || val === null) {
+    return { ok: true, value: [] };
+  }
+  if (!Array.isArray(val)) {
+    return { ok: false, status: 400, error: `Field "${key}" must be an array.` };
+  }
+  if (val.length > maxItems) {
+    return { ok: false, status: 400, error: `Field "${key}" allows at most ${maxItems} items.` };
+  }
+  const out: string[] = [];
+  for (let i = 0; i < val.length; i++) {
+    if (typeof val[i] !== 'string') {
+      return { ok: false, status: 400, error: `Field "${key}[${i}]" must be a string.` };
+    }
+    if ((val[i] as string).length > maxItemLen) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Field "${key}[${i}]" exceeds maximum length of ${maxItemLen} characters.`,
+      };
+    }
+    out.push(val[i] as string);
+  }
+  return { ok: true, value: out };
+}
+
+function readScalarRecord(
+  value: unknown,
+  label: string,
+  maxKeys: number,
+  maxValueLen: number
+): ValidationResult<Record<string, string | number | boolean>> {
+  if (value === undefined || value === null) {
+    return { ok: true, value: {} };
+  }
+  if (!isPlainObject(value)) {
+    return { ok: false, status: 400, error: `Field "${label}" must be an object.` };
+  }
+  const entries = Object.entries(value);
+  if (entries.length > maxKeys) {
+    return { ok: false, status: 400, error: `Field "${label}" allows at most ${maxKeys} entries.` };
+  }
+  const out: Record<string, string | number | boolean> = {};
+  for (const [k, v] of entries) {
+    if (k.length === 0 || k.length > 80) {
+      return { ok: false, status: 400, error: `Attribute key in "${label}" must be 1 to 80 characters.` };
+    }
+    if (typeof v === 'string') {
+      if (v.length > maxValueLen) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Attribute "${k}" in "${label}" exceeds maximum length of ${maxValueLen} characters.`,
+        };
+      }
+      out[k] = v;
+    } else if (typeof v === 'number') {
+      if (!Number.isFinite(v)) {
+        return { ok: false, status: 400, error: `Attribute "${k}" in "${label}" must be a finite number.` };
+      }
+      out[k] = v;
+    } else if (typeof v === 'boolean') {
+      out[k] = v;
+    } else {
+      return {
+        ok: false,
+        status: 400,
+        error: `Attribute "${k}" in "${label}" must be a string, number, or boolean.`,
+      };
+    }
+  }
+  return { ok: true, value: out };
+}
+
+export interface ValidatedAnalyzeProductBody {
+  imageRefs: string[];
+  productTitleHint?: string;
+  rawSupplierInfo?: string;
+  userNotes?: string;
+  brandHint?: string;
+  condition?: string;
+  sku?: string;
+  price?: number;
+  cost?: number;
+  stockQuantity?: number;
+  currency?: string;
+  language?: string;
+  storeId?: string;
+  targetMarketplaceHint?: string;
+}
+
+export function validateAnalyzeProductBody(
+  body: unknown,
+  uid: string
+): ValidationResult<ValidatedAnalyzeProductBody> {
+  if (!isPlainObject(body)) {
+    return { ok: false, status: 400, error: 'Request body must be a JSON object.' };
+  }
+
+  let imageRefs: string[] = [];
+  if (body.imageRefs !== undefined) {
+    if (!Array.isArray(body.imageRefs)) {
+      return { ok: false, status: 400, error: 'Field "imageRefs" must be an array.' };
+    }
+    if (body.imageRefs.length > MAX_ANALYZE_IMAGES) {
+      return {
+        ok: false,
+        status: 400,
+        error: `At most ${MAX_ANALYZE_IMAGES} images can be analyzed per request.`,
+      };
+    }
+    for (let i = 0; i < body.imageRefs.length; i++) {
+      const ref = body.imageRefs[i];
+      if (typeof ref !== 'string' || !ref.trim()) {
+        return { ok: false, status: 400, error: `imageRefs[${i}] must be a non-empty string.` };
+      }
+      const trimmed = ref.trim();
+      if (trimmed.startsWith('/api/media/')) {
+        const parsed = parseMediaRef(trimmed);
+        if (!parsed) {
+          return { ok: false, status: 400, error: `imageRefs[${i}] is not a valid media reference.` };
+        }
+        if (!parseOwnedMediaRef(trimmed, uid)) {
+          return {
+            ok: false,
+            status: 403,
+            error: "Forbidden: Cannot access another user's uploaded image.",
+          };
+        }
+      } else if (!trimmed.startsWith('data:image/')) {
+        return {
+          ok: false,
+          status: 400,
+          error: `imageRefs[${i}] must be an uploaded media reference or base64 image data URL.`,
+        };
+      } else if (trimmed.length > 12 * 1024 * 1024) {
+        return { ok: false, status: 400, error: `imageRefs[${i}] exceeds maximum allowed image size.` };
+      }
+      imageRefs.push(trimmed);
+    }
+  }
+
+  const productTitleHint = readOptionalString(body, 'productTitleHint', 300);
+  if (!productTitleHint.ok) return productTitleHint;
+  const rawSupplierInfo = readOptionalString(body, 'rawSupplierInfo', 8000);
+  if (!rawSupplierInfo.ok) return rawSupplierInfo;
+  const userNotes = readOptionalString(body, 'userNotes', 4000);
+  if (!userNotes.ok) return userNotes;
+  const brandHint = readOptionalString(body, 'brandHint', 120);
+  if (!brandHint.ok) return brandHint;
+  const condition = readOptionalString(body, 'condition', 60);
+  if (!condition.ok) return condition;
+  const sku = readOptionalString(body, 'sku', 80);
+  if (!sku.ok) return sku;
+  const currency = readOptionalString(body, 'currency', 10);
+  if (!currency.ok) return currency;
+  const language = readOptionalString(body, 'language', 60);
+  if (!language.ok) return language;
+  const storeId = readOptionalString(body, 'storeId', 128);
+  if (!storeId.ok) return storeId;
+  const targetMarketplaceHint = readOptionalString(body, 'targetMarketplaceHint', 120);
+  if (!targetMarketplaceHint.ok) return targetMarketplaceHint;
+
+  const price = readOptionalFiniteNumber(body, 'price', 0);
+  if (!price.ok) return price;
+  const cost = readOptionalFiniteNumber(body, 'cost', 0);
+  if (!cost.ok) return cost;
+  const stockQuantity = readOptionalFiniteNumber(body, 'stockQuantity', 0);
+  if (!stockQuantity.ok) return stockQuantity;
+
+  const hasText = Boolean(
+    productTitleHint.value?.trim() || rawSupplierInfo.value?.trim() || userNotes.value?.trim()
+  );
+  if (imageRefs.length === 0 && !hasText) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Provide at least one product image, a basic product title, or raw supplier description for AI analysis.',
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      imageRefs,
+      productTitleHint: productTitleHint.value,
+      rawSupplierInfo: rawSupplierInfo.value,
+      userNotes: userNotes.value,
+      brandHint: brandHint.value,
+      condition: condition.value,
+      sku: sku.value,
+      price: price.value,
+      cost: cost.value,
+      stockQuantity: stockQuantity.value,
+      currency: currency.value,
+      language: language.value,
+      storeId: storeId.value,
+      targetMarketplaceHint: targetMarketplaceHint.value,
+    },
+  };
+}
+
+export interface ValidatedAdaptListingBody {
+  storeId?: string;
+  language?: string;
+  draft: {
+    title: string;
+    seoDescription: string;
+    keyFeatures: string[];
+    highlights: string[];
+    searchKeywords: string[];
+    specifications: Array<{ key: string; value: string }>;
+    brand?: string;
+    condition?: string;
+  };
+}
+
+export function validateAdaptListingBody(body: unknown): ValidationResult<ValidatedAdaptListingBody> {
+  if (!isPlainObject(body)) {
+    return { ok: false, status: 400, error: 'Request body must be a JSON object.' };
+  }
+  const storeId = readOptionalString(body, 'storeId', 128);
+  if (!storeId.ok) return storeId;
+  const language = readOptionalString(body, 'language', 60);
+  if (!language.ok) return language;
+
+  if (!isPlainObject(body.draft)) {
+    return { ok: false, status: 400, error: 'Field "draft" must be an object.' };
+  }
+  const title = readOptionalString(body.draft, 'title', 300);
+  if (!title.ok) return title;
+  const seoDescription = readOptionalString(body.draft, 'seoDescription', 10_000);
+  if (!seoDescription.ok) return seoDescription;
+  const brand = readOptionalString(body.draft, 'brand', 120);
+  if (!brand.ok) return brand;
+  const condition = readOptionalString(body.draft, 'condition', 60);
+  if (!condition.ok) return condition;
+
+  if (!title.value?.trim() && !seoDescription.value?.trim()) {
+    return { ok: false, status: 400, error: 'Provide a product title or description to adapt for a marketplace.' };
+  }
+
+  const keyFeatures = readOptionalStringArray(body.draft, 'keyFeatures', 20, 500);
+  if (!keyFeatures.ok) return keyFeatures;
+  const highlights = readOptionalStringArray(body.draft, 'highlights', 20, 500);
+  if (!highlights.ok) return highlights;
+  const searchKeywords = readOptionalStringArray(body.draft, 'searchKeywords', 30, 100);
+  if (!searchKeywords.ok) return searchKeywords;
+
+  const specifications: Array<{ key: string; value: string }> = [];
+  if (body.draft.specifications !== undefined) {
+    if (!Array.isArray(body.draft.specifications)) {
+      return { ok: false, status: 400, error: 'Field "draft.specifications" must be an array.' };
+    }
+    if (body.draft.specifications.length > 50) {
+      return { ok: false, status: 400, error: 'Field "draft.specifications" allows at most 50 entries.' };
+    }
+    for (let i = 0; i < body.draft.specifications.length; i++) {
+      const spec = body.draft.specifications[i];
+      if (!isPlainObject(spec) || typeof spec.key !== 'string' || typeof spec.value !== 'string') {
+        return { ok: false, status: 400, error: `draft.specifications[${i}] must have string key and value.` };
+      }
+      if (spec.key.length > 100 || spec.value.length > 500) {
+        return { ok: false, status: 400, error: `draft.specifications[${i}] exceeds allowed length.` };
+      }
+      specifications.push({ key: spec.key, value: spec.value });
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      storeId: storeId.value,
+      language: language.value,
+      draft: {
+        title: title.value?.trim() || 'Untitled Product',
+        seoDescription: seoDescription.value?.trim() || '',
+        keyFeatures: keyFeatures.value,
+        highlights: highlights.value,
+        searchKeywords: searchKeywords.value,
+        specifications,
+        brand: brand.value,
+        condition: condition.value,
+      },
+    },
+  };
+}
+
+export interface BulkEnrichItemInput {
+  sku: string;
+  name: string;
+  brand?: string;
+  category?: string;
+  description?: string;
+  attributes?: Record<string, string | number | boolean>;
+}
+
+export function validateBulkEnrichBody(body: unknown): ValidationResult<{ items: BulkEnrichItemInput[] }> {
+  if (!isPlainObject(body)) {
+    return { ok: false, status: 400, error: 'Request body must be a JSON object.' };
+  }
+  if (!Array.isArray(body.items) || body.items.length === 0) {
+    return { ok: false, status: 400, error: 'Provide at least one product row to enrich.' };
+  }
+  if (body.items.length > MAX_BULK_ENRICH_ITEMS) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Bulk enrichment accepts at most ${MAX_BULK_ENRICH_ITEMS} items per request (received ${body.items.length}). Split into smaller batches.`,
+    };
+  }
+
+  const items: BulkEnrichItemInput[] = [];
+  for (let i = 0; i < body.items.length; i++) {
+    const raw = body.items[i];
+    if (!isPlainObject(raw)) {
+      return { ok: false, status: 400, error: `items[${i}] must be an object.` };
+    }
+    const sku = readOptionalString(raw, 'sku', 80);
+    if (!sku.ok) return { ok: false, status: 400, error: `items[${i}].${sku.error}` };
+    if (!sku.value || !sku.value.trim()) {
+      return { ok: false, status: 400, error: `items[${i}].sku must be a non-empty string.` };
+    }
+    const name = readOptionalString(raw, 'name', 200);
+    if (!name.ok) return { ok: false, status: 400, error: `items[${i}].${name.error}` };
+    if (!name.value || !name.value.trim()) {
+      return { ok: false, status: 400, error: `items[${i}].name must be a non-empty string.` };
+    }
+    const brand = readOptionalString(raw, 'brand', 120);
+    if (!brand.ok) return { ok: false, status: 400, error: `items[${i}].${brand.error}` };
+    const category = readOptionalString(raw, 'category', 200);
+    if (!category.ok) return { ok: false, status: 400, error: `items[${i}].${category.error}` };
+    const description = readOptionalString(raw, 'description', 5000);
+    if (!description.ok) return { ok: false, status: 400, error: `items[${i}].${description.error}` };
+    const attributes = readScalarRecord(raw.attributes, `items[${i}].attributes`, 30, 500);
+    if (!attributes.ok) return attributes;
+
+    items.push({
+      sku: sku.value.trim(),
+      name: name.value.trim(),
+      brand: brand.value?.trim() || undefined,
+      category: category.value?.trim() || undefined,
+      description: description.value?.trim() || undefined,
+      attributes: Object.keys(attributes.value).length > 0 ? attributes.value : undefined,
+    });
+  }
+
+  return { ok: true, value: { items } };
+}
+
+export function validateCredentialUpdateBody(body: unknown): ValidationResult<{
+  appSecret?: string;
+  accessToken?: string;
+  refreshToken?: string;
+  webhookSecret?: string;
+  customHeaderName?: string;
+  customHeaderValue?: string;
+  mergeExisting: boolean;
+}> {
+  if (!isPlainObject(body)) {
+    return { ok: false, status: 400, error: 'Request body must be a JSON object.' };
+  }
+  const fields = [
+    'appSecret',
+    'accessToken',
+    'refreshToken',
+    'webhookSecret',
+    'customHeaderName',
+    'customHeaderValue',
+  ] as const;
+  const out: Record<string, string | undefined> = {};
+  for (const field of fields) {
+    const val = body[field];
+    if (val === undefined) continue;
+    if (typeof val !== 'string') {
+      return { ok: false, status: 400, error: `Field "${field}" must be a string.` };
+    }
+    if (val.length > 4096) {
+      return { ok: false, status: 400, error: `Field "${field}" exceeds maximum allowed length.` };
+    }
+    out[field] = val;
+  }
+  if (body.mergeExisting !== undefined && typeof body.mergeExisting !== 'boolean') {
+    return { ok: false, status: 400, error: 'Field "mergeExisting" must be a boolean.' };
+  }
+  return {
+    ok: true,
+    value: {
+      appSecret: out.appSecret,
+      accessToken: out.accessToken,
+      refreshToken: out.refreshToken,
+      webhookSecret: out.webhookSecret,
+      customHeaderName: out.customHeaderName,
+      customHeaderValue: out.customHeaderValue,
+      mergeExisting: body.mergeExisting !== false,
+    },
+  };
+}
+
+export function validatePublishFields(body: unknown): ValidationResult<{
+  mappedCategoryId: string;
+  mappedCategoryName?: string;
+  mappedAttributes: Record<string, string | number | boolean>;
+  listingTitle?: string;
+  listingPrice?: number;
+  listingStock?: number;
+  externalListingId?: string;
+}> {
+  if (!isPlainObject(body)) {
+    return { ok: false, status: 400, error: 'Request body must be a JSON object.' };
+  }
+  const mappedCategoryId = readOptionalString(body, 'mappedCategoryId', 120);
+  if (!mappedCategoryId.ok) return mappedCategoryId;
+  const mappedCategoryName = readOptionalString(body, 'mappedCategoryName', 300);
+  if (!mappedCategoryName.ok) return mappedCategoryName;
+  const listingTitle = readOptionalString(body, 'listingTitle', 250);
+  if (!listingTitle.ok) return listingTitle;
+  const externalListingId = readOptionalString(body, 'externalListingId', 200);
+  if (!externalListingId.ok) return externalListingId;
+  const listingPrice = readOptionalFiniteNumber(body, 'listingPrice', 0);
+  if (!listingPrice.ok) return listingPrice;
+  const listingStock = readOptionalFiniteNumber(body, 'listingStock', 0);
+  if (!listingStock.ok) return listingStock;
+  if (listingStock.value !== undefined && !Number.isInteger(listingStock.value)) {
+    return { ok: false, status: 400, error: 'Field "listingStock" must be an integer.' };
+  }
+  const mappedAttributes = readScalarRecord(body.mappedAttributes, 'mappedAttributes', 100, 1000);
+  if (!mappedAttributes.ok) return mappedAttributes;
+
+  return {
+    ok: true,
+    value: {
+      mappedCategoryId: mappedCategoryId.value?.trim() || '',
+      mappedCategoryName: mappedCategoryName.value?.trim() || undefined,
+      mappedAttributes: mappedAttributes.value,
+      listingTitle: listingTitle.value?.trim() || undefined,
+      listingPrice: listingPrice.value,
+      listingStock: listingStock.value,
+      externalListingId: externalListingId.value?.trim() || undefined,
+    },
+  };
+}
+
+export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label} timed out after ${timeoutMs} ms.`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}

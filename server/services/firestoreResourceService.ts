@@ -111,6 +111,13 @@ export async function verifyOwnedStoreIfExists(
   }
 }
 
+export async function verifyOwnedStoreExists(
+  auth: AuthContextForVault,
+  storeId: string
+): Promise<void> {
+  await getOwnedStoreConfig(auth, storeId);
+}
+
 export async function verifyOwnedProduct(
   auth: AuthContextForVault,
   productId: string

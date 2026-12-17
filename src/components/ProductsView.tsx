@@ -52,6 +52,7 @@ export function ProductsView({ products, onStartListing, onEditInGenerator }: Pr
   const [imageUrlInput, setImageUrlInput] = useState('');
   const [images, setImages] = useState<string[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
+  const [pageError, setPageError] = useState<string | null>(null);
 
   const openCreate = () => {
     setEditing(null);
@@ -183,14 +184,19 @@ export function ProductsView({ products, onStartListing, onEditInGenerator }: Pr
 
   const handleDelete = async (p: UniversalProduct) => {
     if (!user) return;
-    await deleteProductDocument(p.id);
-    await logActivity(user.uid, {
-      action: 'Deleted Universal Product',
-      entityType: 'product',
-      entityName: p.name,
-      status: 'info',
-      details: `Removed SKU ${p.sku}.`,
-    });
+    setPageError(null);
+    try {
+      await deleteProductDocument(p.id);
+      await logActivity(user.uid, {
+        action: 'Deleted Universal Product',
+        entityType: 'product',
+        entityName: p.name,
+        status: 'info',
+        details: `Removed SKU ${p.sku}.`,
+      });
+    } catch (err) {
+      setPageError(err instanceof Error ? err.message : 'Failed to delete product.');
+    }
   };
 
   const filtered = products.filter((p) => {
@@ -227,6 +233,12 @@ export function ProductsView({ products, onStartListing, onEditInGenerator }: Pr
           <span>Add Product</span>
         </button>
       </div>
+
+      {pageError && (
+        <div className="p-3.5 rounded-lg border border-red-200 bg-red-50 text-xs text-red-800">
+          {pageError}
+        </div>
+      )}
 
       {/* Filters */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">

@@ -1,6 +1,7 @@
 import { Package } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { auth } from '../lib/firebase';
+import { buildApiUrl } from '../lib/apiBaseUrl';
 
 interface SecureMediaImageProps {
   src: string;
@@ -38,9 +39,9 @@ export function SecureMediaImage({ src, alt, className }: SecureMediaImageProps)
     const loadAuthenticatedMedia = async () => {
       try {
         const user = auth.currentUser;
-        if (!user) return;
+        if (!user || !user.emailVerified) return;
         const idToken = await user.getIdToken();
-        const res = await fetch(src, {
+        const res = await fetch(buildApiUrl(src), {
           headers: { Authorization: `Bearer ${idToken}` },
         });
         if (!res.ok) return;

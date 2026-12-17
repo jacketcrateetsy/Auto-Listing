@@ -43,6 +43,20 @@ function getAdminAuth() {
   return getAuth(app);
 }
 
+export function isDecodedTokenVerified(decoded: {
+  uid?: unknown;
+  email?: unknown;
+  email_verified?: unknown;
+}): decoded is { uid: string; email: string; email_verified: true } {
+  return (
+    typeof decoded.uid === 'string' &&
+    decoded.uid.length > 0 &&
+    typeof decoded.email === 'string' &&
+    decoded.email.trim().length > 0 &&
+    decoded.email_verified === true
+  );
+}
+
 export async function requireAuth(
   req: AuthenticatedRequest,
   res: Response,
@@ -67,7 +81,7 @@ export async function requireAuth(
       return;
     }
 
-    if (!decoded.email || decoded.email_verified !== true) {
+    if (!isDecodedTokenVerified(decoded)) {
       res.status(403).json({ error: 'Email verification is required.' });
       return;
     }
