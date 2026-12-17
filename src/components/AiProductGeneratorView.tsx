@@ -803,26 +803,29 @@ export function AiProductGeneratorView({
       const finalSku = sku.trim() || generateAutoSku();
       if (!sku.trim()) setSku(finalSku);
 
-      const adaptedPayload: MarketplaceContentAdaptation | undefined = marketplaceAdaptation
-        ? {
-            ...marketplaceAdaptation,
-            storeId: selectedStore?.id || marketplaceAdaptation.storeId,
-            storeName: selectedStore?.displayName || marketplaceAdaptation.storeName,
-            marketplaceType:
-              selectedStore?.marketplaceType || marketplaceAdaptation.marketplaceType,
-            language: effectiveLanguage,
-            adaptedBullets: adaptedBulletsText
-              .split('\n')
-              .map((s) => s.trim())
-              .filter(Boolean),
-            adaptedTags: adaptedTagsText
-              .split(',')
-              .map((s) => s.trim())
-              .filter(Boolean),
-          }
-        : undefined;
+       const adaptedPayload: MarketplaceContentAdaptation | undefined = marketplaceAdaptation
+          ? {
+              ...marketplaceAdaptation,
+              storeId: selectedStore?.id || marketplaceAdaptation.storeId || '',
+              storeName: selectedStore?.displayName || marketplaceAdaptation.storeName || '',
+              marketplaceType:
+                selectedStore?.marketplaceType || marketplaceAdaptation.marketplaceType || 'universal',
+              language: effectiveLanguage,
+              adaptedTitle: marketplaceAdaptation.adaptedTitle || finalTitle,
+              adaptedDescription: marketplaceAdaptation.adaptedDescription || seoDescription.trim(),
+              adaptedBullets: adaptedBulletsText
+                .split('\n')
+                .map((s) => s.trim())
+                .filter(Boolean),
+              adaptedTags: adaptedTagsText
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean),
+              formattingNotes: marketplaceAdaptation.formattingNotes || 'Marketplace adapted draft.',
+            }
+          : undefined;
 
-      const productPayload = {
+      const productPayload: Omit<UniversalProduct, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'> = {
         name: finalTitle,
         description: seoDescription.trim() || rawSupplierInfo.trim(),
         images: imageUrls.slice(0, 10),
@@ -847,7 +850,9 @@ export function AiProductGeneratorView({
           highlights,
           suggestedCategory: suggestedCategory.trim() || 'General Merchandise',
           missingInfoQuestions: missingQuestions.map((q) => ({
-            ...q,
+            field: q.field || '',
+            question: q.question || '',
+            reason: q.reason || '',
             confirmedAnswer: missingAnswers[q.field] || '',
           })),
           missingInfoConfirmed: true,
