@@ -589,7 +589,7 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
         lastTestedAt: testedAt,
         lastTestMessage: res.message.slice(0, 300),
       };
-      if (res.ok && !res.isDemoMock && (!store.hasAccessToken || !store.oauthConnected)) {
+      if (res.ok && !res.isDemoMock && (!store.hasAppSecret || !store.hasAccessToken || !store.oauthConnected)) {
         const vaultStatus = await apiRequest<StoreCredentialStatus>(
           `/api/stores/${encodeURIComponent(store.id)}/credentials/status`
         ).catch(() => null);
@@ -656,9 +656,15 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
 
       await updateStoreDocument(store.id, {
         oauthConnected: res.credentialStatus.hasAccessToken,
+        hasAppSecret: res.credentialStatus.hasAppSecret,
         hasAccessToken: res.credentialStatus.hasAccessToken,
         hasRefreshToken: res.credentialStatus.hasRefreshToken,
         secretFingerprint: res.credentialStatus.secretFingerprint,
+        ...(res.ok && res.credentialStatus.hasAccessToken && store.status === 'error'
+          ? { status: 'disconnected' as const }
+          : !res.ok && store.mode === 'live'
+            ? { status: 'error' as const }
+            : {}),
         lastTestMessage: res.message.slice(0, 300),
       });
 
@@ -672,9 +678,16 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
 
       setFeedback({ tone: 'info', message: `${store.displayName}: ${res.message}` });
     } catch (err) {
+      const errMsg = formatActionError(err, 'Token refresh failed.');
+      if (store.mode === 'live') {
+        await updateStoreDocument(store.id, {
+          status: 'error',
+          lastTestMessage: errMsg.slice(0, 300),
+        }).catch(() => undefined);
+      }
       setFeedback({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Token refresh failed.',
+        message: errMsg,
       });
     } finally {
       setRefreshingId(null);
@@ -1223,25 +1236,52 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
                 <div className="flex flex-wrap items-center gap-2">
                   {store.marketplaceType === 'daraz' && store.mode === 'live' && (
                     <>
-                      <button
-                        type="button"
-                        onClick={() => void handleConnectDarazOAuth(store)}
-                        disabled={connectingOAuthId !== null}
-                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
-                          store.oauthConnected
-                            ? 'text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100'
-                            : 'text-white bg-blue-600 hover:bg-blue-700'
-                        }`}
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>
-                          {connectingOAuthId === store.id
-                            ? 'Waiting for Daraz...'
-                            : store.oauthConnected
-                              ? 'Re-authorize Daraz'
-                              : 'Authorize with Daraz'}
-                        </span>
-                      </button>
+                      {(() => {
+                        const isWaiting = connectingOAuthId === store.id;
+                        const isDarazAuthorized =
+                          Boolean(
+                            store.appKey?.trim() &&
+                              store.hasAppSecret &&
+                              store.hasAccessToken &&
+                              (store.oauthConnected || store.status === 'connected')
+                          ) && store.status !== 'error';
+                        const isAuthorizedLocked = !isWaiting && isDarazAuthorized;
+
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => void handleConnectDarazOAuth(store)}
+                            disabled={connectingOAuthId !== null || isDarazAuthorized}
+                            title={
+                              isAuthorizedLocked
+                                ? 'Already authorized. Use Refresh Token, or click Disconnect (or run Test Connection if expired) to re-authorize.'
+                                : undefined
+                            }
+                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 disabled:cursor-not-allowed ${
+                              isAuthorizedLocked
+                                ? 'text-emerald-700 bg-emerald-50 border border-emerald-200 opacity-75'
+                                : store.oauthConnected
+                                  ? 'text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 cursor-pointer disabled:opacity-60'
+                                  : 'text-white bg-blue-600 hover:bg-blue-700 cursor-pointer disabled:opacity-60'
+                            }`}
+                          >
+                            {isAuthorizedLocked ? (
+                              <Check className="w-3.5 h-3.5" />
+                            ) : (
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {isWaiting
+                                ? 'Waiting for Daraz...'
+                                : isAuthorizedLocked
+                                  ? 'Authorized'
+                                  : store.oauthConnected
+                                    ? 'Re-authorize Daraz'
+                                    : 'Authorize with Daraz'}
+                            </span>
+                          </button>
+                        );
+                      })()}
                       {connectingOAuthId === store.id && (
                         <>
                           <button
