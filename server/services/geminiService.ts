@@ -47,9 +47,9 @@ async function generateContentWithFallback(
   requestFactory: (model: string) => Parameters<typeof ai.models.generateContent>[0],
   options: { maxAttempts?: number; timeoutMs?: number } = {}
 ): Promise<GenerateContentResponse> {
-  const models = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
-  const maxAttempts = options.maxAttempts ?? 2;
-  const timeoutMs = options.timeoutMs ?? 30_000;
+  const models = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+  const maxAttempts = options.maxAttempts ?? 1;
+  const timeoutMs = options.timeoutMs ?? 45_000;
   let lastError: unknown;
 
   for (const model of models) {
@@ -68,10 +68,22 @@ async function generateContentWithFallback(
           typeof err === 'object' && err !== null && 'status' in err
             ? (err as { status: number }).status
             : 0;
+        const isRateLimitOrTimeout =
+          status === 429 ||
+          status === 503 ||
+          status === 504 ||
+          errMsg.toLowerCase().includes('timed out') ||
+          errMsg.toLowerCase().includes('quota') ||
+          errMsg.toLowerCase().includes('exhausted') ||
+          errMsg.toLowerCase().includes('unavailable');
+
         console.warn(
           `Gemini API generateContent failed with model ${model} (attempt ${attempt}/${maxAttempts}, status ${status}): ${errMsg}`
         );
-        if ((status === 503 || status === 429) && attempt < maxAttempts) {
+
+        if (isRateLimitOrTimeout) {
+          break;
+        } else if ((status === 503 || status === 429) && attempt < maxAttempts) {
           await new Promise((r) => setTimeout(r, 1000 * attempt));
         } else {
           break;
