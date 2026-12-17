@@ -370,8 +370,11 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
     try {
       const callbackUrl = getConfiguredDarazCallbackUrl();
       res.json({ callbackUrl });
-    } catch {
-      res.status(500).json({ error: 'Daraz OAuth callback URL is not configured on the backend.' });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : '';
+      res.status(500).json({
+        error: detail || 'Daraz OAuth callback URL is not configured on the backend.',
+      });
     }
   });
 
@@ -387,8 +390,11 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
       let callbackUrl: string;
       try {
         callbackUrl = getConfiguredDarazCallbackUrl();
-      } catch {
-        res.status(500).json({ error: 'Daraz OAuth callback URL is not configured on the backend.' });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : '';
+        res.status(500).json({
+          error: detail || 'Daraz OAuth callback URL is not configured on the backend.',
+        });
         return;
       }
       const callbackOrigin = new URL(callbackUrl).origin;

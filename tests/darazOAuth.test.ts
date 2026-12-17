@@ -103,9 +103,36 @@ describe('Daraz OAuth configuration and URL helpers', () => {
     assert.equal(
       resolveDarazOAuthCallbackUrl({
         APP_URL: 'https://ais-dev-example.run.app/',
+        RENDER_EXTERNAL_URL: 'https://ignored-render.onrender.com',
         NODE_ENV: 'production',
       }),
       'https://ais-dev-example.run.app/api/daraz/oauth/callback'
+    );
+
+    assert.equal(
+      resolveDarazOAuthCallbackUrl({
+        RENDER_EXTERNAL_URL: 'https://auto-listing.onrender.com/',
+        NODE_ENV: 'production',
+      }),
+      'https://auto-listing.onrender.com/api/daraz/oauth/callback'
+    );
+
+    assert.equal(
+      resolveDarazOAuthCallbackUrl({
+        APP_URL: 'MY_APP_URL',
+        RENDER_EXTERNAL_URL: 'https://auto-listing.onrender.com',
+        NODE_ENV: 'production',
+      }),
+      'https://auto-listing.onrender.com/api/daraz/oauth/callback'
+    );
+
+    assert.throws(
+      () =>
+        resolveDarazOAuthCallbackUrl({
+          RENDER_EXTERNAL_URL: 'http://auto-listing.onrender.com',
+          NODE_ENV: 'production',
+        }),
+      /https:\/\//i
     );
 
     // Ignores MY_APP_URL placeholder and falls back to localhost outside production

@@ -60,6 +60,24 @@ export function normalizeExactOrigin(raw: string | undefined): string | null {
   return parsed.origin;
 }
 
+function resolveBaseOriginCallbackUrl(raw: string, envName: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`Invalid ${envName}. Expected a valid https:// base URL.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${envName} must not contain embedded credentials.`);
+  }
+  const allowedProtocol =
+    parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname));
+  if (!allowedProtocol) {
+    throw new Error(`${envName} must use https:// (http:// is allowed only for localhost/127.0.0.1).`);
+  }
+  return `${parsed.origin}${DARAZ_OAUTH_CALLBACK_PATH}`;
+}
+
 /**
  * Resolves the Daraz OAuth redirect_uri strictly from backend environment variables.
  * Never derives the callback URL from `req.headers.host` (which may be rewritten by proxies).
@@ -96,21 +114,12 @@ export function resolveDarazOAuthCallbackUrl(env: NodeJS.ProcessEnv = process.en
 
   const appUrl = env.APP_URL?.trim();
   if (appUrl && appUrl !== 'MY_APP_URL') {
-    let parsed: URL;
-    try {
-      parsed = new URL(appUrl);
-    } catch {
-      throw new Error('Invalid APP_URL. Expected a valid https:// base URL.');
-    }
-    if (parsed.username || parsed.password) {
-      throw new Error('APP_URL must not contain embedded credentials.');
-    }
-    const allowedProtocol =
-      parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname));
-    if (!allowedProtocol) {
-      throw new Error('APP_URL must use https:// (http:// is allowed only for localhost/127.0.0.1).');
-    }
-    return `${parsed.origin}${DARAZ_OAUTH_CALLBACK_PATH}`;
+    return resolveBaseOriginCallbackUrl(appUrl, 'APP_URL');
+  }
+
+  const renderUrl = env.RENDER_EXTERNAL_URL?.trim();
+  if (renderUrl) {
+    return resolveBaseOriginCallbackUrl(renderUrl, 'RENDER_EXTERNAL_URL');
   }
 
   const nodeEnv = (env.NODE_ENV || '').trim().toLowerCase();

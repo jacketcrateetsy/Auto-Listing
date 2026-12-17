@@ -58,15 +58,16 @@ export function parseAllowedOrigins(env: NodeJS.ProcessEnv = process.env): Set<s
     allowed.add(normalized);
   }
 
-  const appUrl = env.APP_URL?.trim();
-  if (appUrl && appUrl !== 'MY_APP_URL') {
+  for (const candidate of [env.APP_URL, env.RENDER_EXTERNAL_URL]) {
+    const rawUrl = candidate?.trim();
+    if (!rawUrl || rawUrl === 'MY_APP_URL') continue;
     try {
-      const parsed = new URL(appUrl);
+      const parsed = new URL(rawUrl);
       if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
         allowed.add(parsed.origin);
       }
     } catch {
-      // Ignore malformed APP_URL placeholder; explicit ALLOWED_ORIGINS is strictly validated above.
+      // Ignore malformed platform URL placeholder; explicit ALLOWED_ORIGINS is strictly validated above.
     }
   }
 
