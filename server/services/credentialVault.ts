@@ -304,6 +304,13 @@ export function encryptCredentialPayload(
   };
 }
 
+class CredentialDecryptionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CredentialDecryptionError';
+  }
+}
+
 export function decryptCredentialRecord(
   record: EncryptedCredentialDocument,
   ownerId: string,
@@ -314,18 +321,24 @@ export function decryptCredentialRecord(
     throw new Error('Forbidden: Store credential ownership verification failed.');
   }
   const key = getValidatedMasterKey();
-  const decipher = crypto.createDecipheriv(
-    'aes-256-gcm',
-    key,
-    Buffer.from(record.iv, 'base64')
-  );
-  decipher.setAAD(Buffer.from(`${ownerId}:${storeId}`, 'utf8'));
-  decipher.setAuthTag(Buffer.from(record.authTag, 'base64'));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(record.ciphertext, 'base64')),
-    decipher.final(),
-  ]);
-  return JSON.parse(decrypted.toString('utf8')) as StoreSecretPayload;
+  try {
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      key,
+      Buffer.from(record.iv, 'base64')
+    );
+    decipher.setAAD(Buffer.from(`${ownerId}:${storeId}`, 'utf8'));
+    decipher.setAuthTag(Buffer.from(record.authTag, 'base64'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(record.ciphertext, 'base64')),
+      decipher.final(),
+    ]);
+    return JSON.parse(decrypted.toString('utf8')) as StoreSecretPayload;
+  } catch {
+    throw new CredentialDecryptionError(
+      'Unable to decrypt stored credentials because the server encryption key does not match the key used when they were saved. Open Edit Credentials, re-enter all required credentials together, and save again.'
+    );
+  }
 }
 
 /**
@@ -636,19 +649,36 @@ export async function saveStoreCredentials(
   let merged: StoreSecretPayload = {};
 
   if (mergeExisting) {
-    try {
-      merged = await getDecryptedStoreCredentials(auth, storeId);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : '';
-      if (
-        message.startsWith('Forbidden:') ||
-        message.startsWith('Failed to read') ||
-        message.startsWith('GCP_PROJECT_ID') ||
-        message.startsWith('Unable to acquire')
-      ) {
-        throw err;
+    const existingRecord = await provider.loadEncryptedRecord(auth, storeId);
+    if (existingRecord) {
+      try {
+        if (provider.loadDecryptedViaProvider) {
+          const fromProvider = await provider.loadDecryptedViaProvider(auth, storeId);
+          merged = fromProvider ?? decryptCredentialRecord(existingRecord, auth.ownerId, storeId);
+        } else {
+          merged = decryptCredentialRecord(existingRecord, auth.ownerId, storeId);
+        }
+      } catch (err) {
+        if (err instanceof CredentialDecryptionError) {
+          const missingReplacement: string[] = [];
+          if (existingRecord.hasAppSecret && !(incoming.appSecret && incoming.appSecret.trim())) {
+            missingReplacement.push('App Secret');
+          }
+          if (existingRecord.hasAccessToken && !(incoming.accessToken && incoming.accessToken.trim())) {
+            missingReplacement.push('Access Token');
+          }
+          if (missingReplacement.length > 0) {
+            throw new Error(
+              `Unable to decrypt previously saved credentials (the server encryption key may have changed). To avoid erasing saved secrets, please re-enter ${missingReplacement.join(' and ')} together and save again.`
+            );
+          }
+          // Caller provided fresh values for all previously stored required secrets;
+          // allow re-encrypting cleanly with the active master key.
+          merged = {};
+        } else {
+          throw err;
+        }
       }
-      merged = {};
     }
   }
 

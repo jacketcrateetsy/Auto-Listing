@@ -392,6 +392,30 @@ describe('DarazAdapter live and demo operations (mocked network)', () => {
     assert.equal(fetchMock.mock.callCount(), 0);
   });
 
+  it('reports exact missing credentials in live testConnection without calling fetch', async () => {
+    const fetchMock = mock.method(globalThis, 'fetch', async () => {
+      throw new Error('fetch should not be called when required live credentials are missing');
+    });
+
+    const missingSecret = await adapter.testConnection(makeCtx({}, { appSecret: '   ' }));
+    assert.equal(missingSecret.ok, false);
+    assert.equal(missingSecret.status, 'error');
+    assert.match(missingSecret.message, /Live Daraz mode requires App Key, App Secret, and Access Token\./);
+    assert.match(missingSecret.message, /Missing: App Secret\./);
+
+    const missingToken = await adapter.testConnection(makeCtx({}, { accessToken: undefined }));
+    assert.equal(missingToken.ok, false);
+    assert.match(missingToken.message, /Missing: Access Token\./);
+
+    const missingAll = await adapter.testConnection(
+      makeCtx({ appKey: '' }, { appSecret: '', accessToken: '' })
+    );
+    assert.equal(missingAll.ok, false);
+    assert.match(missingAll.message, /Missing: App Key, App Secret, Access Token\./);
+
+    assert.equal(fetchMock.mock.callCount(), 0);
+  });
+
   it('uploads owned PNG bytes via multipart FormData with signed fields excluding binary file', async () => {
     await localProvider.save('user_a', 'sample.png', VALID_PNG_BYTES);
     let capturedUrl = '';

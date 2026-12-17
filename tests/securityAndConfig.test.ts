@@ -18,6 +18,8 @@ import {
   type CredentialStorageProvider,
   type EncryptedCredentialDocument,
   deleteStoreCredentials,
+  encryptCredentialPayload,
+  getDecryptedStoreCredentials,
   saveStoreCredentials,
   setCredentialProviderForTesting,
 } from '../server/services/credentialVault.ts';
@@ -313,6 +315,94 @@ describe('Credential vault delete verification and merge error propagation', () 
         return true;
       }
     );
+  });
+
+  it('refuses to silently wipe undecryptable secrets on partial merge and recovers when all secrets are re-entered', async () => {
+    const oldKey = crypto.randomBytes(32).toString('hex');
+    const newKey = crypto.randomBytes(32).toString('hex');
+    process.env.CREDENTIAL_VAULT_MASTER_KEY = oldKey;
+
+    let stored: EncryptedCredentialDocument | null = null;
+    let saveCalls = 0;
+    const provider: CredentialStorageProvider = {
+      backendName: 'firestore-aes-256-gcm',
+      async saveEncryptedRecord(_auth, record) {
+        saveCalls += 1;
+        stored = { ...record };
+      },
+      async loadEncryptedRecord() {
+        return stored ? { ...stored } : null;
+      },
+      async deleteRecord() {
+        stored = null;
+      },
+    };
+    setCredentialProviderForTesting(provider);
+
+    const enc = encryptCredentialPayload(auth.ownerId, 'store_1', {
+      appSecret: 'old_secret_value',
+      accessToken: 'old_token_value',
+    });
+    stored = {
+      ...makeRecord(auth.ownerId, 'store_1'),
+      iv: enc.iv,
+      authTag: enc.authTag,
+      ciphertext: enc.ciphertext,
+      hasAppSecret: true,
+      hasAccessToken: true,
+      hasRefreshToken: false,
+    };
+
+    // Rotate master key without re-encrypting stored record
+    process.env.CREDENTIAL_VAULT_MASTER_KEY = newKey;
+
+    await assert.rejects(
+      () => getDecryptedStoreCredentials(auth, 'store_1'),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Unable to decrypt stored credentials/);
+        assert.equal(err.message.includes('old_secret_value'), false);
+        return true;
+      }
+    );
+
+    // Partial update (only Access Token) must fail instead of wiping App Secret
+    await assert.rejects(
+      () => saveStoreCredentials(auth, 'store_1', { accessToken: 'NEW_TOKEN_SECRET_XYZ' }, true),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Unable to decrypt previously saved credentials/);
+        assert.match(err.message, /App Secret/);
+        assert.equal(err.message.includes('NEW_TOKEN_SECRET_XYZ'), false);
+        return true;
+      }
+    );
+    assert.equal(saveCalls, 0);
+
+    // Full re-entry of all previously saved required secrets succeeds under the new key
+    const replaced = await saveStoreCredentials(
+      auth,
+      'store_1',
+      { appSecret: 'fresh_secret_123', accessToken: 'fresh_token_456' },
+      true
+    );
+    assert.equal(saveCalls, 1);
+    assert.equal(replaced.hasAppSecret, true);
+    assert.equal(replaced.hasAccessToken, true);
+
+    const decrypted = await getDecryptedStoreCredentials(auth, 'store_1');
+    assert.deepEqual(decrypted, {
+      appSecret: 'fresh_secret_123',
+      accessToken: 'fresh_token_456',
+    });
+
+    // Subsequent partial update merges normally when the master key matches
+    await saveStoreCredentials(auth, 'store_1', { accessToken: 'rotated_token_789' }, true);
+    const mergedAfter = await getDecryptedStoreCredentials(auth, 'store_1');
+    assert.deepEqual(mergedAfter, {
+      appSecret: 'fresh_secret_123',
+      accessToken: 'rotated_token_789',
+    });
   });
 });
 

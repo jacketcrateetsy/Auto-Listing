@@ -45,6 +45,37 @@ interface StoreConnectionsViewProps {
   stores: StoreConnection[];
 }
 
+function formatActionError(err: unknown, fallback: string): string {
+  if (!(err instanceof Error) || !err.message) return fallback;
+  const raw = err.message.trim();
+  if (raw.startsWith('{') && raw.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: unknown };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        return parsed.error.trim();
+      }
+    } catch {
+      // Keep original message
+    }
+  }
+  return raw;
+}
+
+function getMissingDarazLiveFields(
+  marketplaceType: MarketplaceType,
+  mode: ConnectionMode,
+  appKey: string,
+  hasAppSecret: boolean,
+  hasAccessToken: boolean
+): string[] {
+  if (marketplaceType !== 'daraz' || mode !== 'live') return [];
+  const missing: string[] = [];
+  if (!appKey.trim()) missing.push('App Key');
+  if (!hasAppSecret) missing.push('App Secret');
+  if (!hasAccessToken) missing.push('Access Token');
+  return missing;
+}
+
 export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
   const { user } = useAuth();
   const [definitions, setDefinitions] = useState<AdapterDefinition[]>([]);
@@ -88,6 +119,7 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
   const [customHeaderName, setCustomHeaderName] = useState('');
   const [customHeaderValue, setCustomHeaderValue] = useState('');
   const [saving, setSaving] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   useEffect(() => {
     fetch(buildApiUrl('/api/adapters/definitions'))
@@ -245,6 +277,7 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
     setRefreshToken('');
     setCustomHeaderName('');
     setCustomHeaderValue('');
+    setModalError(null);
     setShowAddModal(true);
   };
 
@@ -262,6 +295,7 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
     setRefreshToken('');
     setCustomHeaderName('');
     setCustomHeaderValue('');
+    setModalError(null);
     setShowAddModal(true);
   };
 
@@ -269,6 +303,7 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
     e.preventDefault();
     if (!user || saving) return;
     setSaving(true);
+    setModalError(null);
     setFeedback(null);
 
     try {
@@ -291,6 +326,12 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
       const trimmedAppKey = appKey.trim();
       const trimmedAccountId = accountIdentifier.trim();
 
+      let savedCredStatus = {
+        hasAppSecret: false,
+        hasAccessToken: false,
+        hasRefreshToken: false,
+      };
+
       if (editingStore) {
         const credStatus = hasSecretInput
           ? await apiRequest<StoreCredentialStatus>(
@@ -310,6 +351,11 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
           : await apiRequest<StoreCredentialStatus>(
               `/api/stores/${encodeURIComponent(storeId)}/credentials/status`
             );
+        savedCredStatus = {
+          hasAppSecret: Boolean(credStatus.hasAppSecret),
+          hasAccessToken: Boolean(credStatus.hasAccessToken),
+          hasRefreshToken: Boolean(credStatus.hasRefreshToken),
+        };
 
         const connectionChanged =
           hasSecretInput ||
@@ -317,6 +363,13 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
           trimmedBaseUrl !== editingStore.apiBaseUrl ||
           trimmedAppKey !== (editingStore.appKey || '');
         const hasAnySecret = credStatus.hasAccessToken || credStatus.hasAppSecret;
+        const missingDaraz = getMissingDarazLiveFields(
+          marketplaceType,
+          mode,
+          trimmedAppKey,
+          savedCredStatus.hasAppSecret,
+          savedCredStatus.hasAccessToken
+        );
         const nextStatus =
           mode === 'demo'
             ? 'demo'
@@ -326,11 +379,15 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
         const nextTestMessage =
           mode === 'demo'
             ? 'Configured in Demo Mode (mock responses enabled).'
-            : connectionChanged && hasAnySecret
-              ? 'Credentials or endpoint updated. Click Test Connection to verify.'
-              : !hasAnySecret
-                ? 'No credentials configured in backend vault.'
-                : editingStore.lastTestMessage || '';
+            : missingDaraz.length === 1 && missingDaraz[0] === 'Access Token'
+              ? 'App Key and App Secret saved. Paste an Access Token or click "Authorize with Daraz" before running Test Connection.'
+              : missingDaraz.length > 0
+                ? `Missing for Live Daraz mode: ${missingDaraz.join(', ')}. Click Edit Credentials to add them.`
+                : connectionChanged && hasAnySecret
+                  ? 'Credentials or endpoint updated. Click Test Connection to verify.'
+                  : !hasAnySecret
+                    ? 'No credentials configured in backend vault.'
+                    : editingStore.lastTestMessage || '';
 
         await updateStoreDocument(storeId, {
           displayName: trimmedName,
@@ -399,6 +456,18 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
                 },
               }
             );
+            savedCredStatus = {
+              hasAppSecret: Boolean(credStatus.hasAppSecret),
+              hasAccessToken: Boolean(credStatus.hasAccessToken),
+              hasRefreshToken: Boolean(credStatus.hasRefreshToken),
+            };
+            const missingDaraz = getMissingDarazLiveFields(
+              marketplaceType,
+              mode,
+              trimmedAppKey,
+              savedCredStatus.hasAppSecret,
+              savedCredStatus.hasAccessToken
+            );
             await updateStoreDocument(storeId, {
               oauthConnected: Boolean(credStatus.hasAccessToken),
               hasAppSecret: credStatus.hasAppSecret,
@@ -408,7 +477,11 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
               lastTestMessage:
                 mode === 'demo'
                   ? 'Configured in Demo Mode (mock responses enabled).'
-                  : 'Credentials saved. Click Test Connection to verify.',
+                  : missingDaraz.length === 1 && missingDaraz[0] === 'Access Token'
+                    ? 'App Key and App Secret saved. Paste an Access Token or click "Authorize with Daraz" before running Test Connection.'
+                    : missingDaraz.length > 0
+                      ? `Missing for Live Daraz mode: ${missingDaraz.join(', ')}. Click Edit Credentials to add them.`
+                      : 'Credentials saved. Click Test Connection to verify.',
             });
           } catch (credErr) {
             await deleteStoreDocument(storeId).catch(() => undefined);
@@ -426,20 +499,38 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
       }
 
       setShowAddModal(false);
-      setFeedback({
-        tone: 'success',
-        message: hasSecretInput
-          ? mode === 'live'
-            ? marketplaceType === 'daraz' && !accessToken.trim() && !editingStore?.hasAccessToken
-              ? `Store "${trimmedName}" saved. Click "Authorize with Daraz" on the store card to complete OAuth sign-in.`
-              : `Store "${trimmedName}" saved. Secrets were encrypted on the backend (AES-256-GCM). Click "Test Connection" to verify live access.`
-            : `Store "${trimmedName}" saved in Demo Mode with encrypted credentials stored as ciphertext.`
-          : `Store "${trimmedName}" saved.`,
-      });
+      setModalError(null);
+      const finalMissingDaraz = getMissingDarazLiveFields(
+        marketplaceType,
+        mode,
+        trimmedAppKey,
+        savedCredStatus.hasAppSecret,
+        savedCredStatus.hasAccessToken
+      );
+      if (mode === 'live' && finalMissingDaraz.length > 0) {
+        setFeedback({
+          tone: 'info',
+          message:
+            finalMissingDaraz.length === 1 && finalMissingDaraz[0] === 'Access Token'
+              ? `Store "${trimmedName}" saved. App Key and App Secret are saved — paste an Access Token or click "Authorize with Daraz" on the store card before testing.`
+              : `Store "${trimmedName}" saved, but Live Daraz mode is still missing: ${finalMissingDaraz.join(', ')}. Click "Edit Credentials" to add them.`,
+        });
+      } else {
+        setFeedback({
+          tone: 'success',
+          message: hasSecretInput
+            ? mode === 'live'
+              ? `Store "${trimmedName}" saved. Secrets were encrypted on the backend (AES-256-GCM). Click "Test Connection" to verify live access.`
+              : `Store "${trimmedName}" saved in Demo Mode with encrypted credentials stored as ciphertext.`
+            : `Store "${trimmedName}" saved.`,
+        });
+      }
     } catch (err) {
+      const message = formatActionError(err, 'Failed to save store connection.');
+      setModalError(message);
       setFeedback({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Failed to save store connection.',
+        message,
       });
     } finally {
       setSaving(false);
@@ -495,7 +586,7 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
     } catch (err) {
       setFeedback({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Connection test failed.',
+        message: formatActionError(err, 'Connection test failed.'),
       });
     } finally {
       setTestingId(null);
@@ -883,28 +974,57 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
                   </div>
                   <div>
                     <span className="text-slate-500">App Key / Client ID</span>
-                    <div className="mt-0.5 font-mono text-slate-800 truncate">
-                      {store.appKey || 'Not configured'}
+                    <div
+                      className={`mt-0.5 font-mono truncate ${
+                        store.appKey?.trim()
+                          ? 'text-slate-800'
+                          : store.mode === 'live' &&
+                              (store.marketplaceType === 'daraz' || store.marketplaceType === 'woocommerce')
+                            ? 'text-amber-700 font-medium'
+                            : 'text-slate-500'
+                      }`}
+                    >
+                      {store.appKey?.trim() || 'Missing'}
                     </div>
                   </div>
                   <div>
-                    <span className="text-slate-500">Encrypted Vault Secrets</span>
-                    <div className="mt-0.5 flex items-center gap-1.5 text-slate-800">
+                    <span className="text-slate-500">App Secret (Vault)</span>
+                    <div className="mt-0.5 flex items-center gap-1.5">
                       <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="font-mono">
-                        {store.hasAppSecret || store.hasAccessToken
-                          ? `Encrypted ${store.secretFingerprint || '••••'}`
-                          : 'No secrets stored'}
+                      <span
+                        className={
+                          store.hasAppSecret
+                            ? 'text-slate-800'
+                            : store.mode === 'live' &&
+                                (store.marketplaceType === 'daraz' || store.marketplaceType === 'woocommerce')
+                              ? 'text-amber-700 font-medium'
+                              : 'text-slate-500'
+                        }
+                      >
+                        {store.hasAppSecret
+                          ? `Encrypted${store.secretFingerprint && !store.hasAccessToken ? ` ${store.secretFingerprint}` : ''}`
+                          : store.mode === 'live' &&
+                              (store.marketplaceType === 'daraz' || store.marketplaceType === 'woocommerce')
+                            ? 'Missing'
+                            : 'Not stored'}
                       </span>
                     </div>
                   </div>
                   <div>
                     <span className="text-slate-500">OAuth / Token State</span>
-                    <div className="mt-0.5 text-slate-800">
+                    <div
+                      className={`mt-0.5 ${
+                        store.hasAccessToken
+                          ? 'text-slate-800'
+                          : store.mode === 'live' && store.marketplaceType === 'daraz'
+                            ? 'text-amber-700 font-medium'
+                            : 'text-slate-600'
+                      }`}
+                    >
                       {store.oauthSupported
-                        ? store.oauthConnected
-                          ? 'Access Token Encrypted'
-                          : 'OAuth Token Pending'
+                        ? store.hasAccessToken
+                          ? `Access Token Saved${store.secretFingerprint ? ` (${store.secretFingerprint})` : ''}${store.hasRefreshToken ? ' · Refresh Saved' : ''}`
+                          : 'Access Token Missing'
                         : 'Static Key Auth'}
                     </div>
                   </div>
@@ -1014,7 +1134,10 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
               </div>
               <button
                 type="button"
-                onClick={() => setShowAddModal(false)}
+                onClick={() => {
+                  setShowAddModal(false);
+                  setModalError(null);
+                }}
                 className="text-xs font-medium text-slate-500 hover:text-slate-800 px-2 py-1 cursor-pointer"
               >
                 Close
@@ -1235,10 +1358,22 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
                 )
               )}
 
+              {modalError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-lg border bg-red-50 border-red-200 text-xs text-red-800"
+                >
+                  {modalError}
+                </div>
+              )}
+
               <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-3">
                 <button
                   type="button"
-                  onClick={() => setShowAddModal(false)}
+                  onClick={() => {
+                    setShowAddModal(false);
+                    setModalError(null);
+                  }}
                   className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
                 >
                   Cancel

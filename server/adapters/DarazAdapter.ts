@@ -577,12 +577,16 @@ export class DarazAdapter implements MarketplaceAdapter {
       };
     }
 
-    if (!ctx.store.appKey || !ctx.secrets.appSecret || !ctx.secrets.accessToken) {
+    const missingFields: string[] = [];
+    if (!ctx.store.appKey?.trim()) missingFields.push('App Key');
+    if (!ctx.secrets.appSecret?.trim()) missingFields.push('App Secret');
+    if (!ctx.secrets.accessToken?.trim()) missingFields.push('Access Token');
+    if (missingFields.length > 0) {
       return {
         ok: false,
         isDemoMock: false,
         status: 'error',
-        message: 'Live Daraz mode requires App Key, App Secret, and Access Token.',
+        message: `Live Daraz mode requires App Key, App Secret, and Access Token. Missing: ${missingFields.join(', ')}.`,
         latencyMs: Date.now() - started,
         capabilities: this.capabilities,
       };

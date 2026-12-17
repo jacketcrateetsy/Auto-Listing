@@ -67,6 +67,7 @@ function isMarketplaceType(val: unknown): val is MarketplaceType {
 function mapErrorStatus(message: string, fallback = 500): number {
   if (message.startsWith('Forbidden:')) return 403;
   if (message.includes('not found')) return 404;
+  if (message.startsWith('Unable to decrypt ')) return 409;
   if (message.startsWith('Invalid ') || message.startsWith('Provide at least') || message.startsWith('Unsupported ')) {
     return 400;
   }
