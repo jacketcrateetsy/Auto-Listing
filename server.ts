@@ -471,9 +471,50 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
         url,
         callbackUrl,
         expiresInSeconds: Math.floor(DARAZ_OAUTH_STATE_TTL_MS / 1000),
+        serverTimestampMs: Date.now(),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to initialize Daraz OAuth.';
+      res.status(mapErrorStatus(message, 500)).json({ error: message });
+    }
+  });
+
+  app.get('/api/daraz/oauth/status', authMiddleware, async (req: AuthenticatedRequest, res) => {
+    try {
+      const auth = { ownerId: req.user!.uid, idToken: req.user!.idToken };
+      const storeId = typeof req.query.storeId === 'string' ? req.query.storeId.trim() : '';
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(storeId)) {
+        res.status(400).json({ error: 'Valid storeId query parameter is required.' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+
+      const outcome = darazOAuthStore.consumeOutcome(auth.ownerId, storeId);
+      if (outcome?.status === 'success' && outcome.credentialStatus) {
+        res.json({
+          status: 'success',
+          completedAt: outcome.completedAt,
+          credentialStatus: outcome.credentialStatus,
+        });
+        return;
+      }
+      if (outcome?.status === 'error') {
+        res.json({
+          status: 'error',
+          completedAt: outcome.completedAt,
+          error: outcome.error || 'Daraz OAuth authorization failed. Please try again.',
+        });
+        return;
+      }
+
+      const credentialStatus = await getCredentialStatus(auth, storeId);
+      res.json({
+        status: 'pending',
+        credentialStatus,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to inspect Daraz OAuth status.';
       res.status(mapErrorStatus(message, 500)).json({ error: message });
     }
   });
@@ -513,29 +554,38 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
         sendCallbackHtml(400, {
           success: false,
           error:
-            'Invalid, expired, or already-used OAuth state. Please start the Daraz connection again from Store Connections.',
+            state && !cookieNonce
+              ? 'Missing OAuth security cookie. Your browser may be blocking third-party cookies (common in embedded previews or Incognito). Open the app directly in a standard browser tab and click "Authorize with Daraz" again.'
+              : 'Invalid, expired, or already-used OAuth state. Please start the Daraz connection again from Store Connections.',
         });
         return;
       }
 
-      if (providerError) {
-        console.error('Daraz OAuth callback returned provider error:', providerError.replace(/[^a-zA-Z0-9_.-]/g, '_'));
-        sendCallbackHtml(400, {
+      const finishPendingError = (statusCode: number, error: string) => {
+        darazOAuthStore.recordOutcome(pending.ownerId, {
+          status: 'error',
+          storeId: pending.storeId,
+          error,
+        });
+        sendCallbackHtml(statusCode, {
           success: false,
           storeId: pending.storeId,
           targetOrigin: pending.openerOrigin,
-          error: classifyDarazOAuthError(providerError, providerErrorDesc),
+          error,
         });
+      };
+
+      if (providerError) {
+        console.error('Daraz OAuth callback returned provider error:', providerError.replace(/[^a-zA-Z0-9_.-]/g, '_'));
+        finishPendingError(400, classifyDarazOAuthError(providerError, providerErrorDesc));
         return;
       }
 
       if (!code || code.length > 512) {
-        sendCallbackHtml(400, {
-          success: false,
-          storeId: pending.storeId,
-          targetOrigin: pending.openerOrigin,
-          error: 'Daraz did not return a valid authorization code. Please click "Authorize with Daraz" and try again.',
-        });
+        finishPendingError(
+          400,
+          'Daraz did not return a valid authorization code. Please click "Authorize with Daraz" and try again.'
+        );
         return;
       }
 
@@ -550,24 +600,19 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
           !(authoritativeStore.appKey || '').trim() ||
           currentApiBaseUrl !== pending.apiBaseUrl
         ) {
-          sendCallbackHtml(400, {
-            success: false,
-            storeId: pending.storeId,
-            targetOrigin: pending.openerOrigin,
-            error:
-              'This Daraz store configuration changed or is no longer eligible for OAuth. Please restart authorization from Store Connections.',
-          });
+          finishPendingError(
+            400,
+            'This Daraz store configuration changed or is no longer eligible for OAuth. Please restart authorization from Store Connections.'
+          );
           return;
         }
 
         const secrets = await getDecryptedCredentials(auth, pending.storeId);
         if (!secrets.appSecret || !secrets.appSecret.trim()) {
-          sendCallbackHtml(400, {
-            success: false,
-            storeId: pending.storeId,
-            targetOrigin: pending.openerOrigin,
-            error: 'Daraz App Secret is missing from the credential vault. Save it in Store Connections and try again.',
-          });
+          finishPendingError(
+            400,
+            'Daraz App Secret is missing from the credential vault. Save it in Store Connections and try again.'
+          );
           return;
         }
 
@@ -575,12 +620,7 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
         if (!exchange.ok || !exchange.accessToken) {
           const safeCode = (exchange.errorCode || 'unknown').replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 64);
           console.error(`Daraz OAuth token exchange failed (code=${safeCode})`);
-          sendCallbackHtml(400, {
-            success: false,
-            storeId: pending.storeId,
-            targetOrigin: pending.openerOrigin,
-            error: classifyDarazOAuthError(exchange.errorCode, exchange.message),
-          });
+          finishPendingError(400, classifyDarazOAuthError(exchange.errorCode, exchange.message));
           return;
         }
 
@@ -594,6 +634,11 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
           true
         );
 
+        darazOAuthStore.recordOutcome(pending.ownerId, {
+          status: 'success',
+          storeId: pending.storeId,
+          credentialStatus,
+        });
         sendCallbackHtml(200, {
           success: true,
           storeId: pending.storeId,
@@ -611,16 +656,14 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
           `Daraz OAuth callback failed (reason=${isAuthExpired ? 'session_or_permission' : isNotFound ? 'store_not_found' : 'storage_or_internal'})`
         );
         // Never return 502/503/504 from the callback so upstream proxies do not intercept the response.
-        sendCallbackHtml(isNotFound ? 404 : 500, {
-          success: false,
-          storeId: pending.storeId,
-          targetOrigin: pending.openerOrigin,
-          error: isAuthExpired
+        finishPendingError(
+          isNotFound ? 404 : 500,
+          isAuthExpired
             ? 'Your sign-in session expired while authorizing with Daraz. Return to the app and click "Authorize with Daraz" again.'
             : isNotFound
               ? 'The target Daraz store could not be found. Return to Store Connections and try again.'
-              : 'Failed to save Daraz authorization tokens securely. Please try again.',
-        });
+              : 'Failed to save Daraz authorization tokens securely. Please try again.'
+        );
       }
     }
   );

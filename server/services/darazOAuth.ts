@@ -28,11 +28,21 @@ export interface CreateDarazOAuthStateInput {
   apiBaseUrl: string;
 }
 
+export interface DarazOAuthOutcome {
+  status: 'success' | 'error';
+  storeId: string;
+  completedAt: number;
+  expiresAt: number;
+  credentialStatus?: CredentialStatusSummary;
+  error?: string;
+}
+
 export interface DarazOAuthStateStoreOptions {
   ttlMs?: number;
   maxEntries?: number;
   now?: () => number;
   backingMap?: Map<string, PendingDarazOAuthState>;
+  outcomesMap?: Map<string, DarazOAuthOutcome>;
 }
 
 const HEX_TOKEN_REGEX = /^[0-9a-f]{32,128}$/i;
@@ -190,12 +200,14 @@ export function getDarazStateCookieOptions(secure: boolean, includeMaxAge = true
  */
 export class DarazOAuthStateStore {
   private readonly entries: Map<string, PendingDarazOAuthState>;
+  private readonly outcomes: Map<string, DarazOAuthOutcome>;
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly now: () => number;
 
   constructor(options: DarazOAuthStateStoreOptions = {}) {
     this.entries = options.backingMap ?? new Map<string, PendingDarazOAuthState>();
+    this.outcomes = options.outcomesMap ?? new Map<string, DarazOAuthOutcome>();
     this.ttlMs = options.ttlMs ?? DARAZ_OAUTH_STATE_TTL_MS;
     this.maxEntries = options.maxEntries ?? MAX_PENDING_DARAZ_STATES;
     this.now = options.now ?? (() => Date.now());
@@ -205,9 +217,14 @@ export class DarazOAuthStateStore {
     return this.entries.size;
   }
 
+  private outcomeKey(ownerId: string, storeId: string): string {
+    return `${ownerId}:${storeId}`;
+  }
+
   create(input: CreateDarazOAuthStateInput): { state: string; nonce: string; expiresAt: number } {
     const current = this.now();
     this.prune(current);
+    this.outcomes.delete(this.outcomeKey(input.ownerId, input.storeId));
 
     while (this.entries.size >= this.maxEntries) {
       const oldestKey = this.entries.keys().next().value;
@@ -231,6 +248,58 @@ export class DarazOAuthStateStore {
     });
 
     return { state, nonce, expiresAt };
+  }
+
+  recordOutcome(
+    ownerId: string,
+    outcome:
+      | { status: 'success'; storeId: string; credentialStatus: CredentialStatusSummary }
+      | { status: 'error'; storeId: string; error: string }
+  ): void {
+    const current = this.now();
+    this.prune(current);
+    const key = this.outcomeKey(ownerId, outcome.storeId);
+    this.outcomes.delete(key);
+
+    while (this.outcomes.size >= this.maxEntries) {
+      const oldestKey = this.outcomes.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.outcomes.delete(oldestKey);
+    }
+
+    this.outcomes.set(
+      key,
+      outcome.status === 'success'
+        ? {
+            status: 'success',
+            storeId: outcome.storeId,
+            completedAt: current,
+            expiresAt: current + this.ttlMs,
+            credentialStatus: pickPublicCredentialStatus(outcome.credentialStatus),
+          }
+        : {
+            status: 'error',
+            storeId: outcome.storeId,
+            completedAt: current,
+            expiresAt: current + this.ttlMs,
+            error: outcome.error,
+          }
+    );
+  }
+
+  consumeOutcome(ownerId: string, storeId: string): DarazOAuthOutcome | null {
+    const key = this.outcomeKey(ownerId, storeId);
+    const record = this.outcomes.get(key);
+    if (!record) return null;
+    this.outcomes.delete(key);
+    if (record.expiresAt <= this.now()) {
+      return null;
+    }
+    return record;
+  }
+
+  clearOutcome(ownerId: string, storeId: string): void {
+    this.outcomes.delete(this.outcomeKey(ownerId, storeId));
   }
 
   consume(incomingState: string, cookieNonce: string): PendingDarazOAuthState | null {
@@ -269,19 +338,30 @@ export class DarazOAuthStateStore {
         this.entries.delete(key);
       }
     }
+    for (const [key, outcome] of this.outcomes.entries()) {
+      if (outcome.expiresAt <= current) {
+        this.outcomes.delete(key);
+      }
+    }
   }
 }
 
 const GLOBAL_STATE_KEY = '__darazOAuthPendingStates' as const;
+const GLOBAL_OUTCOME_KEY = '__darazOAuthOutcomes' as const;
 
 export function getDefaultDarazOAuthStateStore(): DarazOAuthStateStore {
-  const holder = globalThis as unknown as Record<string, Map<string, PendingDarazOAuthState> | undefined>;
-  let backingMap = holder[GLOBAL_STATE_KEY];
+  const holder = globalThis as unknown as Record<string, unknown>;
+  let backingMap = holder[GLOBAL_STATE_KEY] as Map<string, PendingDarazOAuthState> | undefined;
   if (!(backingMap instanceof Map)) {
     backingMap = new Map<string, PendingDarazOAuthState>();
     holder[GLOBAL_STATE_KEY] = backingMap;
   }
-  return new DarazOAuthStateStore({ backingMap });
+  let outcomesMap = holder[GLOBAL_OUTCOME_KEY] as Map<string, DarazOAuthOutcome> | undefined;
+  if (!(outcomesMap instanceof Map)) {
+    outcomesMap = new Map<string, DarazOAuthOutcome>();
+    holder[GLOBAL_OUTCOME_KEY] = outcomesMap;
+  }
+  return new DarazOAuthStateStore({ backingMap, outcomesMap });
 }
 
 /**
@@ -404,7 +484,7 @@ export function renderDarazOAuthCallbackHtml(params: RenderDarazCallbackHtmlPara
   const title = params.success ? 'Daraz Authorization Complete' : 'Daraz Authorization Failed';
   const heading = params.success ? 'Daraz store authorized' : 'Could not authorize Daraz store';
   const bodyText = params.success
-    ? 'Your Daraz OAuth tokens were encrypted and saved on the server. This window should close automatically.'
+    ? 'Your Daraz OAuth tokens were encrypted and saved on the server. You can close this window safely — your Store Connections tab will update automatically.'
     : params.error || 'Daraz authorization could not be completed. Please return to Store Connections and try again.';
 
   const payload =

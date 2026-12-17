@@ -515,6 +515,15 @@ describe('Daraz OAuth Express routes end-to-end (mocked vault and Daraz)', () =>
       darazOAuthStore: oauthStore,
       getOwnedStore: async (_auth, storeId) => ({ ...storeConfig, storeId }),
       getDecryptedCredentials: async () => ({ ...vaultSecrets }),
+      getCredentialStatus: async (_auth, storeId) => ({
+        storeId,
+        hasAppSecret: Boolean(vaultSecrets.appSecret),
+        hasAccessToken: Boolean(vaultSecrets.accessToken),
+        hasRefreshToken: Boolean(vaultSecrets.refreshToken),
+        secretFingerprint: vaultSecrets.accessToken ? '••••k_99' : '',
+        storageBackend: 'firestore-aes-256-gcm',
+        updatedAt: '2026-12-17T00:00:00.000Z',
+      }),
       exchangeDarazCode: (ctx, code) => exchangeHandler(ctx, code),
       saveCredentials: (auth, storeId, payload, merge) => saveHandler(auth, storeId, payload, merge),
       rateLimits: {
@@ -731,5 +740,73 @@ describe('Daraz OAuth Express routes end-to-end (mocked vault and Daraz)', () =>
     assert.match(saveHtml, /sign-in session expired/i);
     assert.ok(!saveHtml.includes(ACCESS_TOKEN));
     assert.ok(!saveHtml.includes(REFRESH_TOKEN));
+  });
+
+  it('reports pending, success, and verified error outcomes via GET /api/daraz/oauth/status and ignores unauthenticated callback failures', async () => {
+    const start1 = await startOAuth();
+    const cookie1 = extractCookiePair(start1.setCookies, DARAZ_OAUTH_COOKIE_NAME).pair;
+    const state1 = new URL(start1.body.url!).searchParams.get('state')!;
+
+    const before = (await (await fetch(`${baseUrl}/api/daraz/oauth/status?storeId=store_daraz_1`)).json()) as {
+      status: string;
+      credentialStatus?: { hasAccessToken: boolean };
+    };
+    assert.equal(before.status, 'pending');
+    assert.equal(before.credentialStatus?.hasAccessToken, false);
+
+    // Missing cookie returns 400 and does NOT poison the authenticated store outcome
+    const startNoCookie = await startOAuth();
+    const stateNoCookie = new URL(startNoCookie.body.url!).searchParams.get('state')!;
+    const missingCookieRes = await fetch(
+      `${baseUrl}/api/daraz/oauth/callback?code=${encodeURIComponent(AUTH_CODE)}&state=${encodeURIComponent(stateNoCookie)}`
+    );
+    assert.equal(missingCookieRes.status, 400);
+    const missingCookieHtml = await missingCookieRes.text();
+    assert.match(missingCookieHtml, /security cookie/i);
+    const afterMissingCookie = (await (
+      await fetch(`${baseUrl}/api/daraz/oauth/status?storeId=store_daraz_1`)
+    ).json()) as { status: string };
+    assert.equal(afterMissingCookie.status, 'pending');
+
+    // Successful callback records a one-time non-secret success outcome
+    const okRes = await fetch(
+      `${baseUrl}/api/daraz/oauth/callback?code=${encodeURIComponent(AUTH_CODE)}&state=${encodeURIComponent(state1)}`,
+      { headers: { Cookie: cookie1 } }
+    );
+    assert.equal(okRes.status, 200);
+    const statusSuccessText = await (
+      await fetch(`${baseUrl}/api/daraz/oauth/status?storeId=store_daraz_1`)
+    ).text();
+    assert.ok(!statusSuccessText.includes(ACCESS_TOKEN));
+    assert.ok(!statusSuccessText.includes(REFRESH_TOKEN));
+    const statusSuccess = JSON.parse(statusSuccessText) as {
+      status: string;
+      credentialStatus?: { hasAccessToken: boolean };
+    };
+    assert.equal(statusSuccess.status, 'success');
+    assert.equal(statusSuccess.credentialStatus?.hasAccessToken, true);
+
+    // Consumed on first read
+    const statusAfterConsume = (await (
+      await fetch(`${baseUrl}/api/daraz/oauth/status?storeId=store_daraz_1`)
+    ).json()) as { status: string };
+    assert.equal(statusAfterConsume.status, 'pending');
+
+    // Verified failed callback records a safe error outcome
+    const start2 = await startOAuth();
+    const cookie2 = extractCookiePair(start2.setCookies, DARAZ_OAUTH_COOKIE_NAME).pair;
+    const state2 = new URL(start2.body.url!).searchParams.get('state')!;
+    exchangeHandler = async () => ({ ok: false, errorCode: 'InvalidCode', message: `bad ${APP_SECRET}` });
+    await fetch(
+      `${baseUrl}/api/daraz/oauth/callback?code=${encodeURIComponent(AUTH_CODE)}&state=${encodeURIComponent(state2)}`,
+      { headers: { Cookie: cookie2 } }
+    );
+    const statusErr = (await (await fetch(`${baseUrl}/api/daraz/oauth/status?storeId=store_daraz_1`)).json()) as {
+      status: string;
+      error?: string;
+    };
+    assert.equal(statusErr.status, 'error');
+    assert.match(statusErr.error || '', /invalid, expired/i);
+    assert.ok(!(statusErr.error || '').includes(APP_SECRET));
   });
 });

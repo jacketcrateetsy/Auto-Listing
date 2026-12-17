@@ -97,8 +97,13 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
   storesRef.current = stores;
   const oauthPopupRef = useRef<Window | null>(null);
   const oauthPollTimerRef = useRef<number | null>(null);
+  const oauthTimeoutRef = useRef<number | null>(null);
+  const oauthCleanupListenersRef = useRef<(() => void) | null>(null);
+  const oauthCheckRef = useRef<((opts?: { manual?: boolean; closed?: boolean }) => Promise<void>) | null>(null);
+  const oauthCheckingInFlightRef = useRef(false);
   const oauthHandledRef = useRef(false);
   const oauthExpectedOriginRef = useRef<string>('');
+  const [checkingOAuthStatus, setCheckingOAuthStatus] = useState(false);
   const [confirmAction, setConfirmAction] = useState<{
     type: 'delete' | 'disconnect';
     store: StoreConnection;
@@ -154,9 +159,20 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
       window.clearInterval(oauthPollTimerRef.current);
       oauthPollTimerRef.current = null;
     }
+    if (oauthTimeoutRef.current !== null) {
+      window.clearTimeout(oauthTimeoutRef.current);
+      oauthTimeoutRef.current = null;
+    }
+    if (oauthCleanupListenersRef.current) {
+      oauthCleanupListenersRef.current();
+      oauthCleanupListenersRef.current = null;
+    }
+    oauthCheckRef.current = null;
+    oauthCheckingInFlightRef.current = false;
     oauthPopupRef.current = null;
     oauthExpectedOriginRef.current = '';
     setConnectingOAuthId(null);
+    setCheckingOAuthStatus(false);
   }, []);
 
   const syncStoreOAuthStatus = useCallback(
@@ -218,6 +234,11 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
 
       if (data.type === 'DARAZ_OAUTH_SUCCESS' && data.storeId && data.credentialStatus) {
         oauthHandledRef.current = true;
+        try {
+          oauthPopupRef.current?.close();
+        } catch {
+          // Ignore cross-origin close restrictions
+        }
         clearOAuthTracking();
         void syncStoreOAuthStatus(data.storeId, data.credentialStatus).catch((err) => {
           setFeedback({
@@ -246,11 +267,9 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
 
   useEffect(() => {
     return () => {
-      if (oauthPollTimerRef.current !== null) {
-        window.clearInterval(oauthPollTimerRef.current);
-      }
+      clearOAuthTracking();
     };
-  }, []);
+  }, [clearOAuthTracking]);
 
   const currentDef = definitions.find((d) => d.marketplaceType === marketplaceType);
 
@@ -565,11 +584,28 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
       });
 
       const testedAt = new Date().toISOString();
-      await updateStoreDocument(store.id, {
+      const statusUpdates: Partial<Omit<StoreConnection, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>> = {
         status: res.status,
         lastTestedAt: testedAt,
         lastTestMessage: res.message.slice(0, 300),
-      });
+      };
+      if (res.ok && !res.isDemoMock && (!store.hasAccessToken || !store.oauthConnected)) {
+        const vaultStatus = await apiRequest<StoreCredentialStatus>(
+          `/api/stores/${encodeURIComponent(store.id)}/credentials/status`
+        ).catch(() => null);
+        if (vaultStatus) {
+          statusUpdates.oauthConnected = Boolean(vaultStatus.hasAccessToken);
+          statusUpdates.hasAppSecret = vaultStatus.hasAppSecret;
+          statusUpdates.hasAccessToken = vaultStatus.hasAccessToken;
+          statusUpdates.hasRefreshToken = vaultStatus.hasRefreshToken;
+          statusUpdates.secretFingerprint = vaultStatus.secretFingerprint;
+        }
+      }
+      if (res.ok && connectingOAuthId === store.id) {
+        oauthHandledRef.current = true;
+        clearOAuthTracking();
+      }
+      await updateStoreDocument(store.id, statusUpdates);
 
       await logActivity(user.uid, {
         action: 'Tested Store Connection',
@@ -672,10 +708,19 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
     const beforeFingerprint = store.secretFingerprint || '';
 
     try {
-      const res = await apiRequest<{ url: string; callbackUrl: string }>(
+      const res = await apiRequest<{
+        url: string;
+        callbackUrl: string;
+        expiresInSeconds?: number;
+        serverTimestampMs?: number;
+      }>(
         `/api/daraz/oauth/url?storeId=${encodeURIComponent(store.id)}`,
         { credentials: 'include', forceRefreshToken: true }
       );
+      const serverStartedAtMs =
+        typeof res.serverTimestampMs === 'number' && Number.isFinite(res.serverTimestampMs)
+          ? res.serverTimestampMs
+          : startedAtMs;
 
       if (res.callbackUrl) {
         setConfiguredCallbackUrl(res.callbackUrl);
@@ -697,30 +742,154 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
       }
 
       oauthPopupRef.current = popup;
-      oauthPollTimerRef.current = window.setInterval(() => {
-        if (!popup.closed) return;
-        const alreadyHandled = oauthHandledRef.current;
-        clearOAuthTracking();
-        if (alreadyHandled) return;
+      let disposed = false;
+      let closedWhileChecking = false;
 
-        // Re-check vault status in case the user completed OAuth and cross-origin isolation closed window.opener.
-        void apiRequest<StoreCredentialStatus>(`/api/stores/${encodeURIComponent(store.id)}/credentials/status`)
-          .then((status) => {
-            const updatedMs = status.updatedAt ? Date.parse(status.updatedAt) : NaN;
-            const freshlySaved =
-              status.hasAccessToken &&
-              (!hadTokenBefore ||
-                status.secretFingerprint !== beforeFingerprint ||
-                (Number.isFinite(updatedMs) && updatedMs >= startedAtMs - 5000));
-            if (freshlySaved) {
-              return syncStoreOAuthStatus(store.id, status);
-            }
-            return undefined;
-          })
-          .catch(() => {
-            // Popup closed without verified token change
+      const finishWithSuccess = async (credentialStatus: StoreCredentialStatus) => {
+        oauthHandledRef.current = true;
+        try {
+          popup.close();
+        } catch {
+          // Ignore cross-origin close restrictions
+        }
+        clearOAuthTracking();
+        try {
+          await syncStoreOAuthStatus(store.id, credentialStatus);
+        } catch (err) {
+          setFeedback({
+            tone: 'error',
+            message: `Daraz authorized, but updating store status failed: ${formatActionError(err, 'Unknown error.')}`,
           });
+        }
+      };
+
+      const checkOAuthStatus = async (opts: { manual?: boolean; closed?: boolean } = {}) => {
+        if (disposed || oauthHandledRef.current) return;
+        if (oauthCheckingInFlightRef.current) {
+          if (opts.closed) closedWhileChecking = true;
+          return;
+        }
+
+        oauthCheckingInFlightRef.current = true;
+        if (opts.manual) setCheckingOAuthStatus(true);
+        try {
+          const statusRes = await apiRequest<{
+            status: 'success' | 'error' | 'pending';
+            credentialStatus?: StoreCredentialStatus;
+            error?: string;
+          }>(`/api/daraz/oauth/status?storeId=${encodeURIComponent(store.id)}`);
+          if (disposed || oauthHandledRef.current) return;
+
+          if (statusRes.status === 'success' && statusRes.credentialStatus) {
+            await finishWithSuccess(statusRes.credentialStatus);
+            return;
+          }
+
+          if (statusRes.status === 'error') {
+            oauthHandledRef.current = true;
+            clearOAuthTracking();
+            setFeedback({
+              tone: 'error',
+              message: statusRes.error || 'Daraz OAuth authorization failed. Please try again.',
+            });
+            return;
+          }
+
+          const cred = statusRes.credentialStatus;
+          if (cred) {
+            const updatedMs = cred.updatedAt ? Date.parse(cred.updatedAt) : NaN;
+            const freshlySaved =
+              cred.hasAccessToken &&
+              (!hadTokenBefore ||
+                cred.secretFingerprint !== beforeFingerprint ||
+                (Number.isFinite(updatedMs) && updatedMs >= serverStartedAtMs - 5000));
+            if (freshlySaved) {
+              await finishWithSuccess(cred);
+              return;
+            }
+          }
+
+          if (opts.closed || closedWhileChecking) {
+            clearOAuthTracking();
+            setFeedback({
+              tone: 'info',
+              message: `${store.displayName}: Daraz window closed before a new Access Token was received. If you approved it, click "Test Connection" or try "Authorize with Daraz" again.`,
+            });
+          } else if (opts.manual) {
+            setFeedback({
+              tone: 'info',
+              message: `${store.displayName}: No new Daraz Access Token detected yet. Finish approving in the Daraz popup (or check it for an error message), then click "Check Status" again.`,
+            });
+          }
+        } catch (err) {
+          if (disposed || oauthHandledRef.current) return;
+          if (opts.closed || closedWhileChecking) {
+            clearOAuthTracking();
+          } else if (opts.manual) {
+            setFeedback({
+              tone: 'error',
+              message: formatActionError(err, 'Could not check Daraz authorization status.'),
+            });
+          }
+        } finally {
+          oauthCheckingInFlightRef.current = false;
+          if (!disposed) setCheckingOAuthStatus(false);
+        }
+      };
+
+      oauthCheckRef.current = checkOAuthStatus;
+
+      const handleFocus = () => {
+        void checkOAuthStatus();
+      };
+      const handleVisibility = () => {
+        if (document.visibilityState === 'visible') {
+          void checkOAuthStatus();
+        }
+      };
+      window.addEventListener('focus', handleFocus);
+      document.addEventListener('visibilitychange', handleVisibility);
+      oauthCleanupListenersRef.current = () => {
+        disposed = true;
+        window.removeEventListener('focus', handleFocus);
+        document.removeEventListener('visibilitychange', handleVisibility);
+      };
+
+      let lastStatusPollAt = Date.now();
+      oauthPollTimerRef.current = window.setInterval(() => {
+        if (disposed || oauthHandledRef.current) return;
+        let isClosed = false;
+        try {
+          isClosed = Boolean(popup.closed);
+        } catch {
+          isClosed = false;
+        }
+        if (isClosed) {
+          if (oauthPollTimerRef.current !== null) {
+            window.clearInterval(oauthPollTimerRef.current);
+            oauthPollTimerRef.current = null;
+          }
+          void checkOAuthStatus({ closed: true });
+          return;
+        }
+        if (Date.now() - lastStatusPollAt >= 2500) {
+          lastStatusPollAt = Date.now();
+          void checkOAuthStatus();
+        }
       }, 500);
+
+      const timeoutMs =
+        typeof res.expiresInSeconds === 'number' && res.expiresInSeconds > 0
+          ? res.expiresInSeconds * 1000
+          : 10 * 60 * 1000;
+      oauthTimeoutRef.current = window.setTimeout(() => {
+        if (disposed || oauthHandledRef.current) return;
+        clearOAuthTracking();
+        setFeedback({
+          tone: 'error',
+          message: `${store.displayName}: Daraz authorization timed out before completing. Please click "Authorize with Daraz" to try again.`,
+        });
+      }, timeoutMs);
     } catch (err) {
       clearOAuthTracking();
       setFeedback({
@@ -728,6 +897,19 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
         message: err instanceof Error ? err.message : 'Failed to start Daraz OAuth authorization.',
       });
     }
+  };
+
+  const handleCancelDarazOAuth = () => {
+    try {
+      oauthPopupRef.current?.close();
+    } catch {
+      // Ignore cross-origin close restrictions
+    }
+    clearOAuthTracking();
+    setFeedback({
+      tone: 'info',
+      message: 'Daraz authorization canceled. You can click "Authorize with Daraz" again anytime.',
+    });
   };
 
   const handleCopyCallbackUrl = async () => {
@@ -1040,25 +1222,47 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
               <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   {store.marketplaceType === 'daraz' && store.mode === 'live' && (
-                    <button
-                      type="button"
-                      onClick={() => void handleConnectDarazOAuth(store)}
-                      disabled={connectingOAuthId !== null}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
-                        store.oauthConnected
-                          ? 'text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100'
-                          : 'text-white bg-blue-600 hover:bg-blue-700'
-                      }`}
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>
-                        {connectingOAuthId === store.id
-                          ? 'Waiting for Daraz...'
-                          : store.oauthConnected
-                            ? 'Re-authorize Daraz'
-                            : 'Authorize with Daraz'}
-                      </span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleConnectDarazOAuth(store)}
+                        disabled={connectingOAuthId !== null}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                          store.oauthConnected
+                            ? 'text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100'
+                            : 'text-white bg-blue-600 hover:bg-blue-700'
+                        }`}
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>
+                          {connectingOAuthId === store.id
+                            ? 'Waiting for Daraz...'
+                            : store.oauthConnected
+                              ? 'Re-authorize Daraz'
+                              : 'Authorize with Daraz'}
+                        </span>
+                      </button>
+                      {connectingOAuthId === store.id && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void oauthCheckRef.current?.({ manual: true })}
+                            disabled={checkingOAuthStatus}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${checkingOAuthStatus ? 'animate-spin' : ''}`} />
+                            <span>{checkingOAuthStatus ? 'Checking...' : 'Check Status'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleCancelDarazOAuth}
+                            className="inline-flex items-center px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      )}
+                    </>
                   )}
 
                   <button
