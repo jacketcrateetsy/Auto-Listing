@@ -13,11 +13,13 @@ import {
   buildDarazMigrateImageXml,
   buildDarazSignatureBase,
   buildDarazUpdateProductXml,
+  clearDarazCategoryCacheForTesting,
   escapeXml,
   flattenDarazCategoryTree,
   isDarazHostedImageUrl,
   isDarazSuccessCode,
   isValidXmlTagName,
+  searchDarazCategories,
   signDarazRequest,
 } from '../server/adapters/DarazAdapter.ts';
 import type { AdapterContext, AdapterListingPayload } from '../server/adapters/types.ts';
@@ -323,6 +325,50 @@ describe('Daraz XML payload generation', () => {
       leaf: true,
     });
   });
+
+  it('scores multi-word product titles in searchDarazCategories with stemming and stopwords', () => {
+    const pool = [
+      { id: '1', name: 'Wireless Earbuds', path: 'TV, Audio & Wearables > Headphones > Wireless Earbuds', leaf: true },
+      { id: '2', name: 'Phone Cases', path: 'Mobiles > Accessories > Phone Cases', leaf: true },
+      { id: '3', name: 'Mechanical Keyboards', path: 'Computers > Keyboards > Mechanical Keyboards', leaf: true },
+    ];
+    const results = searchDarazCategories(pool, 'Premium Bluetooth Wireless Earbud with Charging Case for Gaming');
+    assert.ok(results.length >= 1);
+    assert.equal(results[0].id, '1');
+  });
+
+  it('emits special_price and highlights HTML while skipping internal app attribute keys', () => {
+    const payload = makePayload({
+      mappedAttributes: {
+        warranty_type: 'No Warranty',
+        Cost: '1200',
+        urduName: 'وائرلیس ایئربڈز',
+        productVolume: '200 cm³',
+        dangerousGoods: 'None',
+        specialPrice: 1999,
+      },
+    });
+    payload.product.attributes = { specialPrice: 1999, Cost: 1200 };
+    payload.product.aiMetadata = {
+      keyFeatures: [],
+      searchKeywords: [],
+      highlights: ['Active noise cancellation', 'USB-C fast charging'],
+      suggestedCategory: '',
+      missingInfoQuestions: [],
+      missingInfoConfirmed: true,
+    };
+
+    const xml = buildDarazCreateProductXml(payload);
+    assert.ok(xml.includes('<special_price>1999</special_price>'));
+    assert.ok(xml.includes('<special_from_date>'));
+    assert.ok(xml.includes('<special_to_date>'));
+    assert.ok(xml.includes('<short_description>'));
+    assert.ok(xml.includes('Active noise cancellation'));
+    assert.ok(!xml.includes('<Cost>'));
+    assert.ok(!xml.includes('<urduName>'));
+    assert.ok(!xml.includes('<productVolume>'));
+    assert.ok(!xml.includes('<dangerousGoods>'));
+  });
 });
 
 describe('DarazAdapter live and demo operations (mocked network)', () => {
@@ -337,6 +383,7 @@ describe('DarazAdapter live and demo operations (mocked network)', () => {
   });
 
   beforeEach(() => {
+    clearDarazCategoryCacheForTesting();
     mock.method(
       dns,
       'lookup',
@@ -662,5 +709,27 @@ describe('DarazAdapter live and demo operations (mocked network)', () => {
     mock.method(globalThis, 'fetch', async () => jsonResponse({ code: '0' }));
     const missingToken = await adapter.refreshToken(makeCtx());
     assert.equal(missingToken.ok, false);
+  });
+
+  it('blocks live createProduct before network call when package weight or dimensions are missing', async () => {
+    const fetchMock = mock.method(globalThis, 'fetch', async () =>
+      jsonResponse({ code: '0', data: { item_id: 999 } })
+    );
+
+    const noWeight = makePayload();
+    noWeight.product.weight = 0;
+    const resWeight = await adapter.createProduct(makeCtx(), noWeight);
+    assert.equal(resWeight.ok, false);
+    assert.equal(resWeight.status, 'failed');
+    assert.match(resWeight.message, /Package Weight/i);
+
+    const noLength = makePayload();
+    noLength.product.dimensions = { length: 0, width: 5, height: 2, unit: 'cm' };
+    const resLength = await adapter.createProduct(makeCtx(), noLength);
+    assert.equal(resLength.ok, false);
+    assert.equal(resLength.status, 'failed');
+    assert.match(resLength.message, /Package Length/i);
+
+    assert.equal(fetchMock.mock.callCount(), 0);
   });
 });

@@ -1,4 +1,9 @@
 import crypto from 'crypto';
+import {
+  INTERNAL_PRODUCT_ATTRIBUTE_KEYS,
+  buildHighlightsHtml,
+  validateDarazListingFields,
+} from '../../src/lib/darazFields.ts';
 import type { MarketplaceAttribute, MarketplaceCategory } from '../../src/types/domain.ts';
 import { readOwnedMediaRef } from '../services/mediaStorage.ts';
 import { assertSafeExternalUrl, validateExternalApiUrl } from './ssrfGuard.ts';
@@ -54,7 +59,108 @@ const RESERVED_PRODUCT_ATTRIBUTE_KEYS = new Set([
   'short_description',
   'description',
   'brand',
+  'SellerSku',
+  'price',
+  'quantity',
+  'special_price',
+  'special_from_date',
+  'special_to_date',
+  'package_weight',
+  'package_length',
+  'package_width',
+  'package_height',
+  ...INTERNAL_PRODUCT_ATTRIBUTE_KEYS,
 ]);
+
+const DARAZ_CATEGORY_CACHE_TTL_MS = 10 * 60 * 1000;
+const DARAZ_CATEGORY_CACHE_MAX_ENTRIES = 20;
+const darazCategoryTreeCache = new Map<
+  string,
+  { expiresAt: number; categories: MarketplaceCategory[] }
+>();
+
+export function clearDarazCategoryCacheForTesting(): void {
+  darazCategoryTreeCache.clear();
+}
+
+const CATEGORY_SEARCH_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'new', 'best', 'pro', 'max', 'plus', 'set',
+  'pcs', 'pack', 'original', 'high', 'quality', 'mini', 'super', 'ultra',
+  'style', 'type', 'size', 'color', 'colour', 'from', 'your', 'off', 'sale',
+  'free', 'price', 'pkr', 'cm', 'mm', 'kg', 'ml', 'gm', 'men', 'women', 'kids',
+  'boys', 'girls', 'latest', 'trending', 'imported', 'heavy', 'duty', 'premium',
+  'portable', 'multipurpose', 'universal', 'compatible', 'inch', 'pieces',
+]);
+
+function stemSimpleToken(token: string): string {
+  if (token.length > 4 && token.endsWith('ies')) return `${token.slice(0, -3)}y`;
+  if (token.length > 4 && (token.endsWith('ches') || token.endsWith('shes') || token.endsWith('xes'))) {
+    return token.slice(0, -2);
+  }
+  if (token.length > 3 && token.endsWith('s') && !token.endsWith('ss')) {
+    return token.slice(0, -1);
+  }
+  return token;
+}
+
+/**
+ * Token-scored search over flattened Daraz categories so full multi-word product titles
+ * return the most relevant leaf categories instead of 0 substring matches.
+ */
+export function searchDarazCategories(
+  pool: MarketplaceCategory[],
+  rawQuery: string,
+  maxResults = 100
+): MarketplaceCategory[] {
+  const q = (rawQuery || '').trim().toLowerCase();
+  if (!q) return pool.slice(0, maxResults);
+
+  const rawTokens = q.split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
+  const meaningfulTokens = rawTokens.filter((t) => !CATEGORY_SEARCH_STOPWORDS.has(t));
+  const tokens = (meaningfulTokens.length > 0 ? meaningfulTokens : rawTokens).slice(0, 12);
+  const stemmedTokens = Array.from(new Set(tokens.map(stemSimpleToken)));
+
+  if (tokens.length === 0) return pool.slice(0, maxResults);
+
+  const scored: Array<{ cat: MarketplaceCategory; score: number }> = [];
+  for (const cat of pool) {
+    const nameLower = cat.name.toLowerCase();
+    const pathLower = (cat.path || cat.name).toLowerCase();
+    const nameWords = new Set(nameLower.split(/[^a-z0-9]+/).filter(Boolean).map(stemSimpleToken));
+    const pathWords = new Set(pathLower.split(/[^a-z0-9]+/).filter(Boolean).map(stemSimpleToken));
+
+    let score = 0;
+    if (nameLower === q) score += 160;
+    else if (nameLower.includes(q)) score += 100;
+    else if (pathLower.includes(q)) score += 65;
+
+    for (const stem of stemmedTokens) {
+      if (nameWords.has(stem)) {
+        score += 24;
+      } else if (nameLower.includes(stem)) {
+        score += 14;
+      } else if (pathWords.has(stem)) {
+        score += 11;
+      } else if (pathLower.includes(stem)) {
+        score += 5;
+      }
+    }
+
+    if (score > 0) {
+      if (cat.leaf) score += 8;
+      scored.push({ cat, score });
+    }
+  }
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const pathDiff = (a.cat.path || a.cat.name).length - (b.cat.path || b.cat.name).length;
+    if (pathDiff !== 0) return pathDiff;
+    return a.cat.name.localeCompare(b.cat.name);
+  });
+
+  return scored.slice(0, maxResults).map((item) => item.cat);
+}
 
 const DARAZ_DEMO_CATEGORIES: MarketplaceCategory[] = [
   { id: '10100401', name: 'Wireless Earbuds & Audio', path: 'TV, Audio / Video, Gaming & Wearables > Audio > Wireless Earbuds', leaf: true },
@@ -313,8 +419,16 @@ function buildAttributesXml(payload: AdapterListingPayload, isUpdate: boolean): 
     parts.push(xmlElement('name', title));
   }
   const description = (payload.product.description || '').trim();
-  if (description) {
+  const highlights = Array.isArray(payload.product.aiMetadata?.highlights)
+    ? payload.product.aiMetadata.highlights.map((h) => String(h).replace(/[<>]/g, '').trim()).filter(Boolean)
+    : [];
+  const highlightsHtml = buildHighlightsHtml(highlights);
+  if (highlightsHtml) {
+    parts.push(xmlElement('short_description', highlightsHtml));
+  } else if (description) {
     parts.push(xmlElement('short_description', description.slice(0, 500)));
+  }
+  if (description) {
     parts.push(xmlElement('description', description));
   }
   const rawBrand =
@@ -377,6 +491,34 @@ function buildSkusXml(payload: AdapterListingPayload): string {
       xmlElement('quantity', entry.quantity),
       xmlElement('price', entry.price),
     ];
+
+    const rawSpecial =
+      payload.mappedAttributes?.special_price ??
+      payload.product.attributes?.specialPrice ??
+      payload.product.aiMetadata?.specialPrice;
+    const specialPrice = Number(rawSpecial);
+    if (Number.isFinite(specialPrice) && specialPrice > 0 && specialPrice < entry.price) {
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const fmtDate = (d: Date, end: boolean) =>
+        `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${end ? '23:59:59' : '00:00:00'}`;
+      const nextYear = new Date(now.getTime());
+      nextYear.setFullYear(nextYear.getFullYear() + 1);
+      const fromDate =
+        typeof payload.mappedAttributes?.special_from_date === 'string' &&
+        payload.mappedAttributes.special_from_date.trim()
+          ? payload.mappedAttributes.special_from_date.trim()
+          : fmtDate(now, false);
+      const toDate =
+        typeof payload.mappedAttributes?.special_to_date === 'string' &&
+        payload.mappedAttributes.special_to_date.trim()
+          ? payload.mappedAttributes.special_to_date.trim()
+          : fmtDate(nextYear, true);
+      fields.push(xmlElement('special_price', Math.round(specialPrice * 100) / 100));
+      fields.push(xmlElement('special_from_date', fromDate));
+      fields.push(xmlElement('special_to_date', toDate));
+    }
+
     if (hasWeight) fields.push(xmlElement('package_weight', Math.round(weightKg * 1000) / 1000));
     if (lengthCm !== null) fields.push(xmlElement('package_length', lengthCm));
     if (widthCm !== null) fields.push(xmlElement('package_width', widthCm));
@@ -860,40 +1002,53 @@ export class DarazAdapter implements MarketplaceAdapter {
         throw new Error('Live Daraz mode requires App Key and App Secret to fetch live categories.');
       }
       const baseUrl = await this.getBaseUrl(ctx);
-      const auth = this.authenticate(ctx, '/category/tree/get');
-      const params = new URLSearchParams(auth.queryParams);
-      const res = await fetch(`${baseUrl.toString().replace(/\/$/, '')}/category/tree/get?${params.toString()}`, {
-        method: 'GET',
-        redirect: 'error',
-        signal: AbortSignal.timeout(10000),
-      });
-      const body = await parseJsonEnvelope<DarazCategoryNode[]>(res);
-      if (!res.ok) {
-        throw new Error(
-          body
-            ? `Daraz live category API returned HTTP ${res.status}: ${formatDarazError(body, 'Request failed.')}`
-            : `Daraz live category API returned HTTP ${res.status}.`
-        );
+      const cacheKey = `${baseUrl.hostname.toLowerCase()}|${ctx.store.appKey}`;
+      const cached = darazCategoryTreeCache.get(cacheKey);
+      let pool: MarketplaceCategory[];
+
+      if (cached && cached.expiresAt > Date.now()) {
+        pool = cached.categories;
+      } else {
+        const auth = this.authenticate(ctx, '/category/tree/get');
+        const params = new URLSearchParams(auth.queryParams);
+        const res = await fetch(`${baseUrl.toString().replace(/\/$/, '')}/category/tree/get?${params.toString()}`, {
+          method: 'GET',
+          redirect: 'error',
+          signal: AbortSignal.timeout(12000),
+        });
+        const body = await parseJsonEnvelope<DarazCategoryNode[]>(res);
+        if (!res.ok) {
+          throw new Error(
+            body
+              ? `Daraz live category API returned HTTP ${res.status}: ${formatDarazError(body, 'Request failed.')}`
+              : `Daraz live category API returned HTTP ${res.status}.`
+          );
+        }
+        if (!body || !isDarazSuccessCode(body.code)) {
+          throw new Error(
+            body
+              ? `Daraz category API rejected request: ${formatDarazError(body, 'Unexpected response.')}`
+              : 'Daraz category API returned an invalid response.'
+          );
+        }
+        const flattened = flattenDarazCategoryTree(body.data, '', 15000);
+        const leafOnly = flattened.filter((c) => c.leaf);
+        pool = leafOnly.length > 0 ? leafOnly : flattened;
+        if (darazCategoryTreeCache.size >= DARAZ_CATEGORY_CACHE_MAX_ENTRIES) {
+          const oldestKey = darazCategoryTreeCache.keys().next().value;
+          if (oldestKey) darazCategoryTreeCache.delete(oldestKey);
+        }
+        darazCategoryTreeCache.set(cacheKey, {
+          expiresAt: Date.now() + DARAZ_CATEGORY_CACHE_TTL_MS,
+          categories: pool,
+        });
       }
-      if (!body || !isDarazSuccessCode(body.code)) {
-        throw new Error(
-          body
-            ? `Daraz category API rejected request: ${formatDarazError(body, 'Unexpected response.')}`
-            : 'Daraz category API returned an invalid response.'
-        );
-      }
-      const flattened = flattenDarazCategoryTree(body.data, '', 5000);
-      const leafOnly = flattened.filter((c) => c.leaf);
-      const pool = leafOnly.length > 0 ? leafOnly : flattened;
-      const filtered = q
-        ? pool.filter((c) => c.name.toLowerCase().includes(q) || c.path.toLowerCase().includes(q))
-        : pool;
-      return { isDemoMock: false, categories: filtered.slice(0, 100) };
+
+      const matched = searchDarazCategories(pool, q, 100);
+      return { isDemoMock: false, categories: matched };
     }
 
-    const filtered = q
-      ? DARAZ_DEMO_CATEGORIES.filter((c) => c.name.toLowerCase().includes(q) || c.path.toLowerCase().includes(q))
-      : DARAZ_DEMO_CATEGORIES;
+    const filtered = searchDarazCategories(DARAZ_DEMO_CATEGORIES, q, 100);
     return {
       isDemoMock: true,
       categories: filtered.length > 0 ? filtered : DARAZ_DEMO_CATEGORIES,
@@ -945,28 +1100,30 @@ export class DarazAdapter implements MarketplaceAdapter {
             : 'Daraz attributes API returned an invalid response.'
         );
       }
+      const mappedAttrs: MarketplaceAttribute[] = (Array.isArray(body.data) ? body.data : [])
+        .filter((a) => typeof a?.name === 'string' && a.name.trim() !== '')
+        .sort((a, b) => Number(b?.is_mandatory === 1) - Number(a?.is_mandatory === 1))
+        .slice(0, 80)
+        .map((a) => {
+          const opts = Array.isArray(a.options)
+            ? a.options.map((o) => o?.name || '').filter(Boolean)
+            : [];
+          return {
+            name: a.name!.trim(),
+            label: (a.label || a.name!).trim(),
+            required: a.is_mandatory === 1,
+            inputType:
+              opts.length > 0
+                ? 'select'
+                : a.input_type === 'numeric'
+                  ? 'number'
+                  : 'text',
+            options: opts.length > 0 ? opts : undefined,
+          };
+        });
       return {
         isDemoMock: false,
-        attributes: (Array.isArray(body.data) ? body.data : [])
-          .filter((a) => typeof a?.name === 'string' && a.name.trim() !== '')
-          .slice(0, 60)
-          .map((a) => {
-            const opts = Array.isArray(a.options)
-              ? a.options.map((o) => o?.name || '').filter(Boolean)
-              : [];
-            return {
-              name: a.name!.trim(),
-              label: (a.label || a.name!).trim(),
-              required: a.is_mandatory === 1,
-              inputType:
-                opts.length > 0
-                  ? 'select'
-                  : a.input_type === 'numeric'
-                    ? 'number'
-                    : 'text',
-              options: opts.length > 0 ? opts : undefined,
-            };
-          }),
+        attributes: mappedAttrs,
       };
     }
 
@@ -1173,6 +1330,41 @@ export class DarazAdapter implements MarketplaceAdapter {
         isDemoMock: false,
         status: 'failed',
         message: 'Blocked live Daraz publish: non-HTTPS or local image path detected. Images must be uploaded to Daraz CDN first.',
+      };
+    }
+
+    const rawSpecial =
+      payload.mappedAttributes?.special_price ??
+      payload.product.attributes?.specialPrice ??
+      payload.product.aiMetadata?.specialPrice;
+    const preflightErrors = validateDarazListingFields({
+      title: payload.listingTitle,
+      mappedCategoryId: payload.mappedCategoryId,
+      brand: payload.product.brand || '',
+      requireExplicitBrand: false,
+      price: payload.listingPrice,
+      specialPrice: rawSpecial !== undefined && rawSpecial !== '' ? Number(rawSpecial) : undefined,
+      stock: payload.listingStock,
+      sellerSku: payload.product.sku || '',
+      variantSkus: Array.isArray(payload.product.variants)
+        ? payload.product.variants.map((v) => v.sku)
+        : [],
+      description: payload.product.description || '',
+      images: payload.uploadedImageUrls,
+      packageWeight: Number(payload.product.weight) || 0,
+      packageLength: Number(payload.product.dimensions?.length) || 0,
+      packageWidth: Number(payload.product.dimensions?.width) || 0,
+      packageHeight: Number(payload.product.dimensions?.height) || 0,
+      dimensionUnit: payload.product.dimensions?.unit || 'cm',
+      requireDangerousGoods: false,
+      enforceImageFormat: false,
+    });
+    if (preflightErrors.length > 0) {
+      return {
+        ok: false,
+        isDemoMock: false,
+        status: 'failed',
+        message: `Blocked live Daraz publish — missing required fields: ${preflightErrors.join(' ')}`,
       };
     }
 

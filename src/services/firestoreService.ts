@@ -3,13 +3,18 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocs,
   limit,
   onSnapshot,
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
+  writeBatch,
+  type QueryConstraint,
+  type QueryDocumentSnapshot,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
@@ -21,8 +26,58 @@ import type {
   UniversalProduct,
 } from '../types/domain';
 
+export type OwnedCollectionName = 'stores' | 'products' | 'listings' | 'bulkJobs' | 'activities';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Removes `undefined` values from plain objects/arrays while leaving Firestore
+ * sentinel values (like `serverTimestamp()`), Timestamps, and Dates untouched.
+ */
+function stripUndefinedDeep<T>(value: T): T {
+  if (typeof value === 'number') {
+    return (Number.isFinite(value) ? value : 0) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue;
+      out[k] = stripUndefinedDeep(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function safeNonNegative(value: unknown): number {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+function safeNonNegativeInt(value: unknown): number {
+  const num = Math.floor(Number(value));
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+function sanitizeImageList(images: unknown): string[] {
+  if (!Array.isArray(images)) return [];
+  return images
+    .map((u) => (typeof u === 'string' ? u.trim() : ''))
+    .filter((u) => u.length > 0 && u.length <= 500)
+    .slice(0, 10);
+}
+
 export function subscribeOwnedCollection<T>(
-  collectionName: 'stores' | 'products' | 'listings' | 'bulkJobs' | 'activities',
+  collectionName: OwnedCollectionName,
   uid: string,
   onData: (items: T[]) => void,
   maxItems = 100
@@ -59,18 +114,32 @@ export async function logActivity(
   uid: string,
   payload: Omit<ActivityLog, 'id' | 'ownerId' | 'createdAt'>
 ): Promise<void> {
+  const safeAction = (payload.action || '').trim().slice(0, 120) || 'Workspace Action';
+  const safeEntityName = (payload.entityName || '').trim().slice(0, 200) || 'Item';
+  const safeDetails = String(payload.details ?? '').slice(0, 500);
   try {
     await addDoc(collection(db, 'activities'), {
       ownerId: uid,
-      action: payload.action.slice(0, 120),
+      action: safeAction,
       entityType: payload.entityType,
-      entityName: payload.entityName.slice(0, 200),
+      entityName: safeEntityName,
       status: payload.status,
-      details: payload.details.slice(0, 500),
+      details: safeDetails,
       createdAt: serverTimestamp(),
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, 'activities');
+  }
+}
+
+export async function safeLogActivity(
+  uid: string,
+  payload: Omit<ActivityLog, 'id' | 'ownerId' | 'createdAt'>
+): Promise<void> {
+  try {
+    await logActivity(uid, payload);
+  } catch {
+    // Already logged by handleFirestoreError; never mask a succeeded primary CRUD action.
   }
 }
 
@@ -121,7 +190,7 @@ export async function updateStoreDocument(
   if (typeof updates.lastTestMessage === 'string') sanitized.lastTestMessage = updates.lastTestMessage.slice(0, 300);
   try {
     await updateDoc(ref, {
-      ...sanitized,
+      ...stripUndefinedDeep(sanitized),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -144,24 +213,33 @@ export async function createProductDocument(
 ): Promise<string> {
   const docId = explicitId || doc(collection(db, 'products')).id;
   const ref = doc(db, 'products', docId);
+  const cleanName = (data.name || '').trim().slice(0, 200) || 'Untitled Product';
+  const cleanSku = (data.sku || '').trim().slice(0, 80) || `SKU-${Date.now().toString(36).toUpperCase()}`;
+  const cleanStatus: UniversalProduct['status'] =
+    data.status === 'draft' || data.status === 'ready' || data.status === 'archived'
+      ? data.status
+      : 'draft';
+  const cleanCurrency = (data.currency || '').trim().slice(0, 10) || 'PKR';
   try {
     await setDoc(ref, {
-      ownerId: uid,
-      name: data.name.slice(0, 200),
-      description: (data.description || '').slice(0, 10000),
-      images: (data.images || []).slice(0, 10),
-      brand: (data.brand || '').slice(0, 120),
-      sku: data.sku.slice(0, 80),
-      price: Number(data.price) || 0,
-      currency: (data.currency || 'USD').slice(0, 10),
-      stockQuantity: Math.max(0, Math.floor(Number(data.stockQuantity) || 0)),
-      weight: Math.max(0, Number(data.weight) || 0),
-      dimensions: data.dimensions || { length: 0, width: 0, height: 0, unit: 'cm' },
-      category: (data.category || '').slice(0, 200),
-      attributes: data.attributes || {},
-      variants: (data.variants || []).slice(0, 30),
-      ...(data.aiMetadata ? { aiMetadata: data.aiMetadata } : {}),
-      status: data.status || 'draft',
+      ...stripUndefinedDeep({
+        ownerId: uid,
+        name: cleanName,
+        description: (data.description || '').slice(0, 10000),
+        images: sanitizeImageList(data.images),
+        brand: (data.brand || '').slice(0, 120),
+        sku: cleanSku,
+        price: safeNonNegative(data.price),
+        currency: cleanCurrency,
+        stockQuantity: safeNonNegativeInt(data.stockQuantity),
+        weight: safeNonNegative(data.weight),
+        dimensions: data.dimensions || { length: 0, width: 0, height: 0, unit: 'cm' },
+        category: (data.category || '').slice(0, 200),
+        attributes: data.attributes || {},
+        variants: Array.isArray(data.variants) ? data.variants.slice(0, 30) : [],
+        ...(data.aiMetadata ? { aiMetadata: data.aiMetadata } : {}),
+        status: cleanStatus,
+      }),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -177,23 +255,35 @@ export async function updateProductDocument(
 ): Promise<void> {
   const ref = doc(db, 'products', productId);
   const sanitized: Record<string, unknown> = { ...updates };
-  if (typeof updates.name === 'string') sanitized.name = updates.name.slice(0, 200);
+  if (typeof updates.name === 'string') {
+    sanitized.name = updates.name.trim().slice(0, 200) || 'Untitled Product';
+  }
   if (typeof updates.description === 'string') sanitized.description = updates.description.slice(0, 10000);
   if (typeof updates.brand === 'string') sanitized.brand = updates.brand.slice(0, 120);
-  if (typeof updates.sku === 'string') sanitized.sku = updates.sku.slice(0, 80);
-  if (typeof updates.currency === 'string') sanitized.currency = updates.currency.slice(0, 10);
-  if (typeof updates.category === 'string') sanitized.category = updates.category.slice(0, 200);
-  if (Array.isArray(updates.images)) sanitized.images = updates.images.slice(0, 10);
-  if (Array.isArray(updates.variants)) sanitized.variants = updates.variants.slice(0, 30);
-  if (updates.price !== undefined) sanitized.price = Math.max(0, Number(updates.price) || 0);
-  if (updates.stockQuantity !== undefined) {
-    sanitized.stockQuantity = Math.max(0, Math.floor(Number(updates.stockQuantity) || 0));
+  if (typeof updates.sku === 'string') {
+    sanitized.sku = updates.sku.trim().slice(0, 80) || `SKU-${Date.now().toString(36).toUpperCase()}`;
   }
-  if (updates.weight !== undefined) sanitized.weight = Math.max(0, Number(updates.weight) || 0);
+  if (typeof updates.currency === 'string') {
+    sanitized.currency = updates.currency.trim().slice(0, 10) || 'PKR';
+  }
+  if (typeof updates.category === 'string') sanitized.category = updates.category.slice(0, 200);
+  if (Array.isArray(updates.images)) sanitized.images = sanitizeImageList(updates.images);
+  if (Array.isArray(updates.variants)) sanitized.variants = updates.variants.slice(0, 30);
+  if (updates.price !== undefined) sanitized.price = safeNonNegative(updates.price);
+  if (updates.stockQuantity !== undefined) {
+    sanitized.stockQuantity = safeNonNegativeInt(updates.stockQuantity);
+  }
+  if (updates.weight !== undefined) sanitized.weight = safeNonNegative(updates.weight);
+  if (updates.status !== undefined) {
+    sanitized.status =
+      updates.status === 'draft' || updates.status === 'ready' || updates.status === 'archived'
+        ? updates.status
+        : 'draft';
+  }
 
   try {
     await updateDoc(ref, {
-      ...sanitized,
+      ...stripUndefinedDeep(sanitized),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -217,29 +307,31 @@ export async function createListingDocument(
   const ref = doc(db, 'listings', docId);
   try {
     await setDoc(ref, {
-      ownerId: uid,
-      productId: data.productId,
-      storeId: data.storeId,
-      marketplaceType: data.marketplaceType,
-      storeName: data.storeName.slice(0, 120),
-      productName: data.productName.slice(0, 200),
-      productSku: data.productSku.slice(0, 80),
-      mappedCategoryId: (data.mappedCategoryId || '').slice(0, 120),
-      mappedCategoryName: (data.mappedCategoryName || '').slice(0, 200),
-      mappedAttributes: data.mappedAttributes || {},
-      listingTitle: data.listingTitle.slice(0, 250),
-      listingPrice: Number(data.listingPrice) || 0,
-      listingStock: Math.max(0, Math.floor(Number(data.listingStock) || 0)),
-      mode: data.mode,
-      isDemoMock: Boolean(data.isDemoMock),
-      status: data.status,
-      ...(data.externalListingId ? { externalListingId: data.externalListingId.slice(0, 200) } : {}),
-      ...(data.externalListingUrl ? { externalListingUrl: data.externalListingUrl.slice(0, 500) } : {}),
-      ...(data.errorMessage ? { errorMessage: data.errorMessage.slice(0, 1000) } : {}),
-      retryCount: Math.max(0, Math.floor(Number(data.retryCount) || 0)),
-      ...(data.batchId ? { batchId: data.batchId.slice(0, 128) } : {}),
-      userConfirmed: Boolean(data.userConfirmed),
-      ...(data.publishedAt ? { publishedAt: data.publishedAt.slice(0, 64) } : {}),
+      ...stripUndefinedDeep({
+        ownerId: uid,
+        productId: data.productId,
+        storeId: data.storeId,
+        marketplaceType: data.marketplaceType,
+        storeName: (data.storeName || 'Store').slice(0, 120),
+        productName: (data.productName || 'Product').slice(0, 200),
+        productSku: (data.productSku || 'SKU').slice(0, 80),
+        mappedCategoryId: (data.mappedCategoryId || '').slice(0, 120),
+        mappedCategoryName: (data.mappedCategoryName || '').slice(0, 200),
+        mappedAttributes: data.mappedAttributes || {},
+        listingTitle: (data.listingTitle || data.productName || 'Untitled Listing').slice(0, 250),
+        listingPrice: safeNonNegative(data.listingPrice),
+        listingStock: safeNonNegativeInt(data.listingStock),
+        mode: data.mode,
+        isDemoMock: Boolean(data.isDemoMock),
+        status: data.status,
+        ...(data.externalListingId ? { externalListingId: data.externalListingId.slice(0, 200) } : {}),
+        ...(data.externalListingUrl ? { externalListingUrl: data.externalListingUrl.slice(0, 500) } : {}),
+        ...(data.errorMessage ? { errorMessage: data.errorMessage.slice(0, 1000) } : {}),
+        retryCount: safeNonNegativeInt(data.retryCount),
+        ...(data.batchId ? { batchId: data.batchId.slice(0, 128) } : {}),
+        userConfirmed: Boolean(data.userConfirmed),
+        ...(data.publishedAt ? { publishedAt: data.publishedAt.slice(0, 64) } : {}),
+      }),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -271,7 +363,7 @@ export async function updateListingDocument(
   }
   try {
     await updateDoc(ref, {
-      ...sanitized,
+      ...stripUndefinedDeep(sanitized),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -322,12 +414,83 @@ export async function updateBulkJobDocument(
   if (Array.isArray(updates.failures)) sanitized.failures = updates.failures.slice(0, 50);
   try {
     await updateDoc(ref, {
-      ...sanitized,
+      ...stripUndefinedDeep(sanitized),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `bulkJobs/${jobId}`);
   }
+}
+
+export async function deleteBulkJobDocument(jobId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'bulkJobs', jobId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `bulkJobs/${jobId}`);
+  }
+}
+
+export async function deleteActivityDocument(activityId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'activities', activityId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `activities/${activityId}`);
+  }
+}
+
+/**
+ * Deletes all documents owned by `uid` (optionally filtered client-side to avoid
+ * requiring composite Firestore indexes) in 400-doc batches directly from Firestore.
+ */
+export async function clearOwnedCollection(
+  collectionName: OwnedCollectionName,
+  uid: string,
+  predicate?: (data: Record<string, unknown>) => boolean
+): Promise<number> {
+  let totalDeleted = 0;
+  let cursor: QueryDocumentSnapshot | null = null;
+  const maxPages = 50;
+
+  try {
+    for (let page = 0; page < maxPages; page++) {
+      const constraints: QueryConstraint[] = cursor
+        ? [where('ownerId', '==', uid), startAfter(cursor), limit(400)]
+        : [where('ownerId', '==', uid), limit(400)];
+      const snapshot = await getDocs(query(collection(db, collectionName), ...constraints));
+      if (snapshot.empty) break;
+
+      const targets = predicate
+        ? snapshot.docs.filter((d) => predicate(d.data() as Record<string, unknown>))
+        : snapshot.docs;
+
+      if (targets.length > 0) {
+        const batch = writeBatch(db);
+        for (const d of targets) {
+          batch.delete(d.ref);
+        }
+        await batch.commit();
+        totalDeleted += targets.length;
+      }
+
+      if (snapshot.size < 400) break;
+      cursor = snapshot.docs[snapshot.docs.length - 1];
+    }
+    return totalDeleted;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, collectionName);
+  }
+}
+
+export async function clearActivityLogs(uid: string): Promise<number> {
+  return clearOwnedCollection('activities', uid);
+}
+
+export async function deleteListingsForProduct(uid: string, productId: string): Promise<number> {
+  return clearOwnedCollection('listings', uid, (data) => data.productId === productId);
+}
+
+export async function deleteListingsForStore(uid: string, storeId: string): Promise<number> {
+  return clearOwnedCollection('listings', uid, (data) => data.storeId === storeId);
 }
 
 export function subscribeAppSettings(

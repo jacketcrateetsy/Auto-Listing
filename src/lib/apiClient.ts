@@ -1,5 +1,6 @@
 import { auth } from './firebase';
 import { buildApiUrl, getApiBaseUrl, resolveApiBaseUrl } from './apiBaseUrl';
+import { formatErrorMessage } from './formatError';
 
 export { buildApiUrl, getApiBaseUrl, resolveApiBaseUrl };
 
@@ -39,13 +40,13 @@ export async function apiRequest<T>(
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const errMsg =
+    const rawMsg =
       typeof data === 'object' && data && 'error' in data && typeof data.error === 'string'
         ? data.error
         : typeof data === 'object' && data && 'message' in data && typeof data.message === 'string'
           ? data.message
           : `Request failed with HTTP ${response.status}`;
-    throw new Error(errMsg);
+    throw new Error(formatErrorMessage(rawMsg, `Request failed with HTTP ${response.status}`));
   }
 
   return data as T;

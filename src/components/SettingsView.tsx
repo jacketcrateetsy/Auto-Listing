@@ -1,16 +1,36 @@
-import { CheckCircle2, Database, Lock, Save, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Database, Lock, Save, ShieldCheck, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/apiClient';
-import { logActivity, saveAppSettings } from '../services/firestoreService';
-import type { ApplicationSettings, ConnectionMode, VaultHealthSummary } from '../types/domain';
+import { formatErrorMessage } from '../lib/formatError';
+import {
+  clearActivityLogs,
+  clearOwnedCollection,
+  safeLogActivity,
+  saveAppSettings,
+} from '../services/firestoreService';
+import type {
+  ApplicationSettings,
+  ConnectionMode,
+  StoreConnection,
+  VaultHealthSummary,
+} from '../types/domain';
 import { StatusText } from './StatusText';
 
 interface SettingsViewProps {
   settings: ApplicationSettings | null;
+  stores?: StoreConnection[];
+  counts?: {
+    products: number;
+    listings: number;
+    bulkJobs: number;
+    activities: number;
+  };
 }
 
-export function SettingsView({ settings }: SettingsViewProps) {
+type CleanupActionId = 'activities' | 'bulkJobs' | 'listings' | 'products' | 'all';
+
+export function SettingsView({ settings, stores = [], counts }: SettingsViewProps) {
   const { user } = useAuth();
   const [defaultCurrency, setDefaultCurrency] = useState<'PKR' | 'USD' | 'EUR' | 'GBP'>(
     settings?.defaultCurrency || 'PKR'
@@ -28,6 +48,9 @@ export function SettingsView({ settings }: SettingsViewProps) {
   const [vaultHealth, setVaultHealth] = useState<VaultHealthSummary | null>(null);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: 'success' | 'error'; message: string } | null>(null);
+  const [confirmCleanup, setConfirmCleanup] = useState<CleanupActionId | null>(null);
+  const [cleaningAction, setCleaningAction] = useState<CleanupActionId | null>(null);
+  const [cleanupFeedback, setCleanupFeedback] = useState<{ tone: 'success' | 'error'; message: string } | null>(null);
 
   useEffect(() => {
     if (settings) {
@@ -62,7 +85,7 @@ export function SettingsView({ settings }: SettingsViewProps) {
         },
         Boolean(settings)
       );
-      await logActivity(user.uid, {
+      await safeLogActivity(user.uid, {
         action: 'Updated Application Settings',
         entityType: 'credentials',
         entityName: 'Workspace Preferences',
@@ -73,12 +96,115 @@ export function SettingsView({ settings }: SettingsViewProps) {
     } catch (err) {
       setFeedback({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Failed to save application settings.',
+        message: formatErrorMessage(err, 'Failed to save application settings.'),
       });
     } finally {
       setSaving(false);
     }
   };
+
+  const handleCleanup = async (action: CleanupActionId) => {
+    if (!user || cleaningAction) return;
+    setCleaningAction(action);
+    setCleanupFeedback(null);
+    try {
+      if (action === 'activities') {
+        const count = await clearActivityLogs(user.uid);
+        setCleanupFeedback({
+          tone: 'success',
+          message: `Permanently deleted ${count} activity log record(s) from Firestore.`,
+        });
+      } else if (action === 'bulkJobs') {
+        const count = await clearOwnedCollection('bulkJobs', user.uid);
+        setCleanupFeedback({
+          tone: 'success',
+          message: `Permanently deleted ${count} bulk job record(s) from Firestore.`,
+        });
+      } else if (action === 'listings') {
+        const count = await clearOwnedCollection('listings', user.uid);
+        setCleanupFeedback({
+          tone: 'success',
+          message: `Permanently deleted ${count} listing record(s) from Firestore.`,
+        });
+      } else if (action === 'products') {
+        const listingsRemoved = await clearOwnedCollection('listings', user.uid);
+        const productsRemoved = await clearOwnedCollection('products', user.uid);
+        setCleanupFeedback({
+          tone: 'success',
+          message: `Permanently deleted ${productsRemoved} product(s) and ${listingsRemoved} linked listing(s) from Firestore.`,
+        });
+      } else if (action === 'all') {
+        for (const store of stores) {
+          await apiRequest(`/api/stores/${encodeURIComponent(store.id)}/credentials`, {
+            method: 'DELETE',
+          });
+        }
+        const storesRemoved = await clearOwnedCollection('stores', user.uid);
+        const listingsRemoved = await clearOwnedCollection('listings', user.uid);
+        const productsRemoved = await clearOwnedCollection('products', user.uid);
+        const jobsRemoved = await clearOwnedCollection('bulkJobs', user.uid);
+        const logsRemoved = await clearActivityLogs(user.uid);
+        setCleanupFeedback({
+          tone: 'success',
+          message: `Workspace cleared: ${storesRemoved} store(s), ${productsRemoved} product(s), ${listingsRemoved} listing(s), ${jobsRemoved} bulk job(s), and ${logsRemoved} activity log(s) deleted permanently.`,
+        });
+      }
+      setConfirmCleanup(null);
+    } catch (err) {
+      setCleanupFeedback({
+        tone: 'error',
+        message: formatErrorMessage(err, 'Failed to clear workspace data from the database.'),
+      });
+    } finally {
+      setCleaningAction(null);
+    }
+  };
+
+  const cleanupRows: Array<{
+    id: CleanupActionId;
+    title: string;
+    description: string;
+    buttonLabel: string;
+    countLabel?: string;
+    danger?: boolean;
+  }> = [
+    {
+      id: 'activities',
+      title: 'Clear Activity Logs',
+      description: 'Permanently delete all Recent Activities records for your account.',
+      buttonLabel: 'Clear Activity Logs',
+      countLabel: counts ? `${counts.activities} records` : undefined,
+    },
+    {
+      id: 'bulkJobs',
+      title: 'Clear Bulk Jobs',
+      description: 'Permanently delete all bulk import and queue batch history.',
+      buttonLabel: 'Clear Bulk Jobs',
+      countLabel: counts ? `${counts.bulkJobs} records` : undefined,
+    },
+    {
+      id: 'listings',
+      title: 'Clear All Listings',
+      description: 'Delete all draft, failed, demo, and published listing records from Firestore (does not unpublish live marketplace items).',
+      buttonLabel: 'Clear All Listings',
+      countLabel: counts ? `${counts.listings} records` : undefined,
+    },
+    {
+      id: 'products',
+      title: 'Clear All Products',
+      description: 'Delete every product in your Universal Catalog along with all linked listing records.',
+      buttonLabel: 'Clear All Products',
+      countLabel: counts ? `${counts.products} products` : undefined,
+    },
+    {
+      id: 'all',
+      title: 'Clear All Workspace Data',
+      description: 'Wipes encrypted store credentials from the vault and deletes all stores, products, listings, bulk jobs, and activity logs. Account profile and preferences stay intact.',
+      buttonLabel: 'Clear All Workspace Data',
+      countLabel: `${stores.length} stores`,
+      danger: true,
+    },
+  ];
 
   return (
     <div className="space-y-6">
@@ -157,7 +283,8 @@ export function SettingsView({ settings }: SettingsViewProps) {
                   Require confirmation for AI missing specifications
                 </div>
                 <div className="text-xs text-slate-500 mt-0.5">
-                  Prevents saving AI-generated products until unverified materials or specs are confirmed.
+                  Shows a verification reminder for AI-generated drafts; publishing to marketplaces
+                  still enforces required fields and explicit confirmation.
                 </div>
               </div>
             </label>
@@ -291,6 +418,94 @@ export function SettingsView({ settings }: SettingsViewProps) {
           )}
         </section>
       </div>
+
+      {/* Workspace Data & Database Cleanup */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-red-600" />
+              <span>Workspace Data &amp; Database Cleanup</span>
+            </h2>
+            <p className="mt-1 text-xs text-slate-500">
+              Permanently remove records from Cloud Firestore for your signed-in account. Deleted items cannot be recovered.
+            </p>
+          </div>
+        </div>
+
+        {cleanupFeedback && (
+          <div
+            className={`p-3 rounded-lg border text-xs ${
+              cleanupFeedback.tone === 'error'
+                ? 'bg-red-50 border-red-200 text-red-800'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            }`}
+          >
+            {cleanupFeedback.message}
+          </div>
+        )}
+
+        <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
+          {cleanupRows.map((row) => (
+            <div
+              key={row.id}
+              className={`p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                row.danger ? 'bg-red-50/40' : ''
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                  <span>{row.title}</span>
+                  {row.countLabel && (
+                    <span className="font-normal text-slate-500 tabular-nums">({row.countLabel})</span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-xs text-slate-600 leading-relaxed">{row.description}</p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {confirmCleanup === row.id ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleCleanup(row.id)}
+                      disabled={cleaningAction !== null}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-lg whitespace-nowrap cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>{cleaningAction === row.id ? 'Deleting...' : 'Confirm Delete'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmCleanup(null)}
+                      disabled={cleaningAction !== null}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmCleanup(row.id);
+                      setCleanupFeedback(null);
+                    }}
+                    disabled={cleaningAction !== null}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap cursor-pointer disabled:opacity-60 ${
+                      row.danger
+                        ? 'text-white bg-red-600 hover:bg-red-700'
+                        : 'text-red-700 bg-white border border-red-200 hover:bg-red-50'
+                    }`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{row.buttonLabel}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
     </div>
   );
 }

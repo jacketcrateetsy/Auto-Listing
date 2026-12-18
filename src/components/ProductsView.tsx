@@ -9,10 +9,12 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { formatErrorMessage } from '../lib/formatError';
 import {
   createProductDocument,
+  deleteListingsForProduct,
   deleteProductDocument,
-  logActivity,
+  safeLogActivity,
   updateProductDocument,
 } from '../services/firestoreService';
 import type { ProductStatus, ProductVariant, UniversalProduct } from '../types/domain';
@@ -52,7 +54,9 @@ export function ProductsView({ products, onStartListing, onEditInGenerator }: Pr
   const [imageUrlInput, setImageUrlInput] = useState('');
   const [images, setImages] = useState<string[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
-  const [pageError, setPageError] = useState<string | null>(null);
+  const [pageFeedback, setPageFeedback] = useState<{ tone: 'success' | 'error'; message: string } | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const openCreate = () => {
     setEditing(null);
@@ -157,7 +161,7 @@ export function ProductsView({ products, onStartListing, onEditInGenerator }: Pr
 
       if (editing) {
         await updateProductDocument(editing.id, payload);
-        await logActivity(user.uid, {
+        await safeLogActivity(user.uid, {
           action: 'Updated Universal Product',
           entityType: 'product',
           entityName: payload.name,
@@ -166,7 +170,7 @@ export function ProductsView({ products, onStartListing, onEditInGenerator }: Pr
         });
       } else {
         await createProductDocument(user.uid, payload);
-        await logActivity(user.uid, {
+        await safeLogActivity(user.uid, {
           action: 'Created Universal Product',
           entityType: 'product',
           entityName: payload.name,
@@ -176,26 +180,41 @@ export function ProductsView({ products, onStartListing, onEditInGenerator }: Pr
       }
       setShowModal(false);
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Failed to save product.');
+      setFormError(formatErrorMessage(err, 'Failed to save product.'));
     } finally {
       setSaving(false);
     }
   };
 
   const handleDelete = async (p: UniversalProduct) => {
-    if (!user) return;
-    setPageError(null);
+    if (!user || deletingId) return;
+    setDeletingId(p.id);
+    setPageFeedback(null);
     try {
+      const removedListings = await deleteListingsForProduct(user.uid, p.id);
       await deleteProductDocument(p.id);
-      await logActivity(user.uid, {
+      await safeLogActivity(user.uid, {
         action: 'Deleted Universal Product',
         entityType: 'product',
         entityName: p.name,
         status: 'info',
-        details: `Removed SKU ${p.sku}.`,
+        details: `Removed SKU ${p.sku} and ${removedListings} linked listing record(s).`,
+      });
+      setConfirmDeleteId(null);
+      setPageFeedback({
+        tone: 'success',
+        message:
+          removedListings > 0
+            ? `Deleted "${p.name}" and ${removedListings} linked listing record(s) from the database.`
+            : `Deleted "${p.name}" from the database.`,
       });
     } catch (err) {
-      setPageError(err instanceof Error ? err.message : 'Failed to delete product.');
+      setPageFeedback({
+        tone: 'error',
+        message: formatErrorMessage(err, 'Failed to delete product.'),
+      });
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -234,9 +253,15 @@ export function ProductsView({ products, onStartListing, onEditInGenerator }: Pr
         </button>
       </div>
 
-      {pageError && (
-        <div className="p-3.5 rounded-lg border border-red-200 bg-red-50 text-xs text-red-800">
-          {pageError}
+      {pageFeedback && (
+        <div
+          className={`p-3.5 rounded-lg border text-xs ${
+            pageFeedback.tone === 'error'
+              ? 'border-red-200 bg-red-50 text-red-800'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          }`}
+        >
+          {pageFeedback.message}
         </div>
       )}
 
@@ -366,14 +391,38 @@ export function ProductsView({ products, onStartListing, onEditInGenerator }: Pr
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDelete(p)}
-                          className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
-                          title="Delete Product"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {confirmDeleteId === p.id ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleDelete(p)}
+                              disabled={deletingId === p.id}
+                              className="px-2 py-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-md cursor-pointer"
+                            >
+                              {deletingId === p.id ? 'Deleting...' : 'Confirm'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              disabled={deletingId === p.id}
+                              className="px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteId(p.id);
+                              setPageFeedback(null);
+                            }}
+                            className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
+                            title="Delete Product"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -442,11 +491,14 @@ export function ProductsView({ products, onStartListing, onEditInGenerator }: Pr
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Category (Optional)
+                  </label>
                   <input
                     type="text"
                     value={category}
                     onChange={(e) => setCategory(e.target.value)}
+                    placeholder="Optional (set in Listing Workflow)"
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                   />
                 </div>

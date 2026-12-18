@@ -508,6 +508,446 @@ export function validatePublishFields(body: unknown): ValidationResult<{
   };
 }
 
+function validateOwnedImageRefs(
+  rawRefs: unknown,
+  uid: string,
+  maxItems: number
+): ValidationResult<string[]> {
+  if (rawRefs === undefined || rawRefs === null) {
+    return { ok: true, value: [] };
+  }
+  if (!Array.isArray(rawRefs)) {
+    return { ok: false, status: 400, error: 'Field "imageRefs" must be an array.' };
+  }
+  const refs: string[] = [];
+  for (let i = 0; i < Math.min(rawRefs.length, maxItems); i++) {
+    const ref = rawRefs[i];
+    if (typeof ref !== 'string' || !ref.trim()) continue;
+    const trimmed = ref.trim();
+    if (trimmed.startsWith('/api/media/')) {
+      if (!parseMediaRef(trimmed)) {
+        return { ok: false, status: 400, error: `imageRefs[${i}] is not a valid media reference.` };
+      }
+      if (!parseOwnedMediaRef(trimmed, uid)) {
+        return {
+          ok: false,
+          status: 403,
+          error: "Forbidden: Cannot access another user's uploaded image.",
+        };
+      }
+      refs.push(trimmed);
+    } else if (trimmed.startsWith('data:image/') && trimmed.length <= 12 * 1024 * 1024) {
+      refs.push(trimmed);
+    }
+  }
+  return { ok: true, value: refs };
+}
+
+export interface ValidatedSelectCategoryBody {
+  storeId?: string;
+  productTitle: string;
+  description?: string;
+  brand?: string;
+  imageRefs: string[];
+  candidates: Array<{ id: string; name: string; path: string; leaf: boolean }>;
+}
+
+export function validateSelectCategoryBody(
+  body: unknown,
+  uid: string
+): ValidationResult<ValidatedSelectCategoryBody> {
+  if (!isPlainObject(body)) {
+    return { ok: false, status: 400, error: 'Request body must be a JSON object.' };
+  }
+  const storeId = readOptionalString(body, 'storeId', 128);
+  if (!storeId.ok) return storeId;
+  const productTitle = readOptionalString(body, 'productTitle', 300);
+  if (!productTitle.ok) return productTitle;
+  if (!productTitle.value?.trim()) {
+    return { ok: false, status: 400, error: 'productTitle is required to pick a category.' };
+  }
+  const description = readOptionalString(body, 'description', 4000);
+  if (!description.ok) return description;
+  const brand = readOptionalString(body, 'brand', 120);
+  if (!brand.ok) return brand;
+
+  const imageRefs = validateOwnedImageRefs(body.imageRefs, uid, 1);
+  if (!imageRefs.ok) return imageRefs;
+
+  if (!Array.isArray(body.candidates) || body.candidates.length === 0) {
+    return { ok: false, status: 400, error: 'Provide at least one candidate category.' };
+  }
+  if (body.candidates.length > 150) {
+    return { ok: false, status: 400, error: 'At most 150 candidate categories are allowed.' };
+  }
+  const candidates: Array<{ id: string; name: string; path: string; leaf: boolean }> = [];
+  for (let i = 0; i < body.candidates.length; i++) {
+    const raw = body.candidates[i];
+    if (!isPlainObject(raw)) continue;
+    const id = typeof raw.id === 'string' ? raw.id.trim().slice(0, 120) : '';
+    const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 200) : '';
+    const catPath = typeof raw.path === 'string' ? raw.path.trim().slice(0, 400) : name;
+    if (!id || !name) continue;
+    candidates.push({ id, name, path: catPath, leaf: raw.leaf !== false });
+  }
+  if (candidates.length === 0) {
+    return { ok: false, status: 400, error: 'No valid candidate categories were supplied.' };
+  }
+
+  return {
+    ok: true,
+    value: {
+      storeId: storeId.value,
+      productTitle: productTitle.value.trim(),
+      description: description.value?.trim() || undefined,
+      brand: brand.value?.trim() || undefined,
+      imageRefs: imageRefs.value,
+      candidates,
+    },
+  };
+}
+
+export interface ValidatedFillListingFieldsBody {
+  storeId?: string;
+  categoryName: string;
+  imageRefs: string[];
+  product: {
+    name: string;
+    description: string;
+    brand: string;
+    sku: string;
+    price: number;
+    currency: string;
+    stockQuantity: number;
+    weight: number;
+    dimensions: { length: number; width: number; height: number; unit: 'cm' | 'in' | 'mm' };
+    attributes: Record<string, string | number | boolean>;
+  };
+  attributes: Array<{
+    name: string;
+    label: string;
+    required: boolean;
+    inputType: 'text' | 'number' | 'select' | 'boolean';
+    options?: string[];
+  }>;
+  existingValues: Record<string, string | number | boolean>;
+}
+
+export function validateFillListingFieldsBody(
+  body: unknown,
+  uid: string
+): ValidationResult<ValidatedFillListingFieldsBody> {
+  if (!isPlainObject(body)) {
+    return { ok: false, status: 400, error: 'Request body must be a JSON object.' };
+  }
+  const storeId = readOptionalString(body, 'storeId', 128);
+  if (!storeId.ok) return storeId;
+  const categoryName = readOptionalString(body, 'categoryName', 300);
+  if (!categoryName.ok) return categoryName;
+  if (!categoryName.value?.trim()) {
+    return { ok: false, status: 400, error: 'categoryName is required before filling attributes.' };
+  }
+  if (!isPlainObject(body.product)) {
+    return { ok: false, status: 400, error: 'Field "product" must be an object.' };
+  }
+  const name = readOptionalString(body.product, 'name', 300);
+  if (!name.ok || !name.value?.trim()) {
+    return { ok: false, status: 400, error: 'product.name is required.' };
+  }
+  const description = readOptionalString(body.product, 'description', 10_000);
+  if (!description.ok) return description;
+  const brand = readOptionalString(body.product, 'brand', 120);
+  if (!brand.ok) return brand;
+  const sku = readOptionalString(body.product, 'sku', 80);
+  if (!sku.ok) return sku;
+  const currency = readOptionalString(body.product, 'currency', 10);
+  if (!currency.ok) return currency;
+  const price = readOptionalFiniteNumber(body.product, 'price', 0);
+  if (!price.ok) return price;
+  const stockQuantity = readOptionalFiniteNumber(body.product, 'stockQuantity', 0);
+  if (!stockQuantity.ok) return stockQuantity;
+  const weight = readOptionalFiniteNumber(body.product, 'weight', 0);
+  if (!weight.ok) return weight;
+
+  const prodAttrs = readScalarRecord(body.product.attributes, 'product.attributes', 60, 1000);
+  if (!prodAttrs.ok) return prodAttrs;
+  const existingValues = readScalarRecord(body.existingValues, 'existingValues', 100, 1000);
+  if (!existingValues.ok) return existingValues;
+
+  const rawDims = isPlainObject(body.product.dimensions) ? body.product.dimensions : {};
+  const dimUnit = rawDims.unit === 'in' || rawDims.unit === 'mm' ? rawDims.unit : 'cm';
+
+  const imageRefs = validateOwnedImageRefs(body.imageRefs ?? body.product.images, uid, 2);
+  if (!imageRefs.ok) return imageRefs;
+
+  const attributes: ValidatedFillListingFieldsBody['attributes'] = [];
+  if (Array.isArray(body.attributes)) {
+    for (const raw of body.attributes.slice(0, 80)) {
+      if (!isPlainObject(raw)) continue;
+      const attrName = typeof raw.name === 'string' ? raw.name.trim().slice(0, 80) : '';
+      if (!attrName) continue;
+      const label = typeof raw.label === 'string' ? raw.label.trim().slice(0, 150) : attrName;
+      const inputType =
+        raw.inputType === 'number' || raw.inputType === 'select' || raw.inputType === 'boolean'
+          ? raw.inputType
+          : 'text';
+      const options = Array.isArray(raw.options)
+        ? raw.options
+            .filter((o): o is string => typeof o === 'string' && o.trim() !== '')
+            .map((o) => o.trim().slice(0, 200))
+            .slice(0, 500)
+        : undefined;
+      attributes.push({
+        name: attrName,
+        label,
+        required: Boolean(raw.required),
+        inputType,
+        ...(options && options.length > 0 ? { options } : {}),
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      storeId: storeId.value,
+      categoryName: categoryName.value.trim(),
+      imageRefs: imageRefs.value,
+      product: {
+        name: name.value.trim(),
+        description: description.value || '',
+        brand: brand.value || '',
+        sku: sku.value || '',
+        price: price.value ?? 0,
+        currency: currency.value || 'PKR',
+        stockQuantity: stockQuantity.value ?? 0,
+        weight: weight.value ?? 0,
+        dimensions: {
+          length: Math.max(0, Number(rawDims.length) || 0),
+          width: Math.max(0, Number(rawDims.width) || 0),
+          height: Math.max(0, Number(rawDims.height) || 0),
+          unit: dimUnit,
+        },
+        attributes: prodAttrs.value,
+      },
+      attributes,
+      existingValues: existingValues.value,
+    },
+  };
+}
+
+export interface ValidatedRefineSuggestionsBody {
+  storeId?: string;
+  language?: string;
+  mode: 'refine' | 'research';
+  imageRefs: string[];
+  draft: {
+    title: string;
+    urduName?: string;
+    brand?: string;
+    sku?: string;
+    condition?: string;
+    seoDescription?: string;
+    keyFeatures: string[];
+    highlights: string[];
+    searchKeywords: string[];
+    packageWeight?: number;
+    packageLength?: number;
+    packageWidth?: number;
+    packageHeight?: number;
+    productVolume?: string;
+    dangerousGoods?: string;
+    specifications: Array<{ key: string; value: string; source?: string }>;
+  };
+  missingQuestions: Array<{ field: string; question: string; reason: string }>;
+  userAnswers: Record<string, string>;
+  additionalSuggestion?: string;
+}
+
+export function validateRefineSuggestionsBody(
+  body: unknown,
+  uid: string
+): ValidationResult<ValidatedRefineSuggestionsBody> {
+  if (!isPlainObject(body)) {
+    return { ok: false, status: 400, error: 'Request body must be a JSON object.' };
+  }
+
+  const storeId = readOptionalString(body, 'storeId', 128);
+  if (!storeId.ok) return storeId;
+  const language = readOptionalString(body, 'language', 60);
+  if (!language.ok) return language;
+  const rawMode = body.mode;
+  const mode: 'refine' | 'research' =
+    rawMode === undefined || rawMode === null || rawMode === 'refine'
+      ? 'refine'
+      : rawMode === 'research'
+        ? 'research'
+        : ('invalid' as 'refine');
+  if (mode !== 'refine' && mode !== 'research') {
+    return { ok: false, status: 400, error: 'Field "mode" must be either "refine" or "research".' };
+  }
+
+  const imageRefs = validateOwnedImageRefs(body.imageRefs, uid, 2);
+  if (!imageRefs.ok) return imageRefs;
+
+  const rawDraft = isPlainObject(body.draft) ? body.draft : null;
+  if (!rawDraft) {
+    return { ok: false, status: 400, error: 'Field "draft" must be an object.' };
+  }
+
+  const title = readOptionalString(rawDraft, 'title', 300);
+  if (!title.ok) return title;
+  const urduName = readOptionalString(rawDraft, 'urduName', 300);
+  if (!urduName.ok) return urduName;
+  const brand = readOptionalString(rawDraft, 'brand', 120);
+  if (!brand.ok) return brand;
+  const sku = readOptionalString(rawDraft, 'sku', 80);
+  if (!sku.ok) return sku;
+  const condition = readOptionalString(rawDraft, 'condition', 60);
+  if (!condition.ok) return condition;
+  const seoDescription = readOptionalString(rawDraft, 'seoDescription', 10_000);
+  if (!seoDescription.ok) return seoDescription;
+  const productVolume = readOptionalString(rawDraft, 'productVolume', 120);
+  if (!productVolume.ok) return productVolume;
+  const dangerousGoods = readOptionalString(rawDraft, 'dangerousGoods', 120);
+  if (!dangerousGoods.ok) return dangerousGoods;
+
+  const packageWeight = readOptionalFiniteNumber(rawDraft, 'packageWeight', 0);
+  if (!packageWeight.ok) return packageWeight;
+  const packageLength = readOptionalFiniteNumber(rawDraft, 'packageLength', 0);
+  if (!packageLength.ok) return packageLength;
+  const packageWidth = readOptionalFiniteNumber(rawDraft, 'packageWidth', 0);
+  if (!packageWidth.ok) return packageWidth;
+  const packageHeight = readOptionalFiniteNumber(rawDraft, 'packageHeight', 0);
+  if (!packageHeight.ok) return packageHeight;
+
+  const keyFeatures = readOptionalStringArray(rawDraft, 'keyFeatures', 20, 500);
+  if (!keyFeatures.ok) return keyFeatures;
+  const highlights = readOptionalStringArray(rawDraft, 'highlights', 20, 500);
+  if (!highlights.ok) return highlights;
+  const searchKeywords = readOptionalStringArray(rawDraft, 'searchKeywords', 30, 100);
+  if (!searchKeywords.ok) return searchKeywords;
+
+  const specifications: Array<{ key: string; value: string; source?: string }> = [];
+  if (rawDraft.specifications !== undefined) {
+    if (!Array.isArray(rawDraft.specifications)) {
+      return { ok: false, status: 400, error: 'Field "draft.specifications" must be an array.' };
+    }
+    if (rawDraft.specifications.length > 50) {
+      return { ok: false, status: 400, error: 'Field "draft.specifications" allows at most 50 entries.' };
+    }
+    for (let i = 0; i < rawDraft.specifications.length; i++) {
+      const spec = rawDraft.specifications[i];
+      if (!isPlainObject(spec) || typeof spec.key !== 'string' || typeof spec.value !== 'string') {
+        return { ok: false, status: 400, error: `draft.specifications[${i}] must have string key and value.` };
+      }
+      if (spec.key.length > 100 || spec.value.length > 500) {
+        return { ok: false, status: 400, error: `draft.specifications[${i}] exceeds allowed length.` };
+      }
+      const k = spec.key.trim();
+      const v = spec.value.trim();
+      if (!k || !v) continue;
+      specifications.push({
+        key: k,
+        value: v,
+        source: typeof spec.source === 'string' ? spec.source.slice(0, 30) : undefined,
+      });
+    }
+  }
+
+  if (!title.value?.trim() && !seoDescription.value?.trim() && imageRefs.value.length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Provide a product title, description, or image before researching or refining suggestions.',
+    };
+  }
+
+  const missingQuestions: Array<{ field: string; question: string; reason: string }> = [];
+  if (body.missingQuestions !== undefined) {
+    if (!Array.isArray(body.missingQuestions)) {
+      return { ok: false, status: 400, error: 'Field "missingQuestions" must be an array.' };
+    }
+    for (const rawQ of body.missingQuestions.slice(0, 15)) {
+      if (!isPlainObject(rawQ)) continue;
+      const field = typeof rawQ.field === 'string' ? rawQ.field.trim().slice(0, 100) : '';
+      const question = typeof rawQ.question === 'string' ? rawQ.question.trim().slice(0, 300) : '';
+      const reason = typeof rawQ.reason === 'string' ? rawQ.reason.trim().slice(0, 300) : '';
+      if (!field || !question) continue;
+      missingQuestions.push({ field, question, reason });
+    }
+  }
+
+  const rawAnswers = body.userAnswers;
+  const userAnswers: Record<string, string> = {};
+  if (rawAnswers !== undefined && rawAnswers !== null) {
+    if (!isPlainObject(rawAnswers)) {
+      return { ok: false, status: 400, error: 'Field "userAnswers" must be an object.' };
+    }
+    const entries = Object.entries(rawAnswers);
+    if (entries.length > 20) {
+      return { ok: false, status: 400, error: 'Field "userAnswers" allows at most 20 entries.' };
+    }
+    for (const [k, v] of entries) {
+      const cleanKey = k.trim().slice(0, 100);
+      if (!cleanKey) continue;
+      if (typeof v !== 'string') {
+        return { ok: false, status: 400, error: `userAnswers["${cleanKey}"] must be a string.` };
+      }
+      if (v.length > 1000) {
+        return { ok: false, status: 400, error: `userAnswers["${cleanKey}"] exceeds maximum length of 1000 characters.` };
+      }
+      const trimmedVal = v.trim();
+      if (trimmedVal) {
+        userAnswers[cleanKey] = trimmedVal;
+      }
+    }
+  }
+
+  const additionalSuggestion = readOptionalString(body, 'additionalSuggestion', 2000);
+  if (!additionalSuggestion.ok) return additionalSuggestion;
+  const cleanSuggestion = additionalSuggestion.value?.trim() || '';
+
+  if (mode === 'refine' && Object.keys(userAnswers).length === 0 && !cleanSuggestion) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Enter at least one answer or suggestion to refine into SEO-friendly copy.',
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      storeId: storeId.value,
+      language: language.value,
+      mode,
+      imageRefs: imageRefs.value,
+      draft: {
+        title: title.value?.trim() || '',
+        urduName: urduName.value?.trim() || undefined,
+        brand: brand.value?.trim() || undefined,
+        sku: sku.value?.trim() || undefined,
+        condition: condition.value?.trim() || undefined,
+        seoDescription: seoDescription.value?.trim() || '',
+        keyFeatures: keyFeatures.value,
+        highlights: highlights.value,
+        searchKeywords: searchKeywords.value,
+        packageWeight: packageWeight.value,
+        packageLength: packageLength.value,
+        packageWidth: packageWidth.value,
+        packageHeight: packageHeight.value,
+        productVolume: productVolume.value?.trim() || undefined,
+        dangerousGoods: dangerousGoods.value?.trim() || undefined,
+        specifications,
+      },
+      missingQuestions,
+      userAnswers,
+      additionalSuggestion: cleanSuggestion || undefined,
+    },
+  };
+}
+
 export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {

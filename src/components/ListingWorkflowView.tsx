@@ -1,27 +1,55 @@
 import {
   AlertTriangle,
   CheckCircle2,
+  Edit3,
+  ExternalLink,
   Eye,
+  Globe,
   Loader2,
   RefreshCw,
   RotateCcw,
+  Search,
   Send,
+  Sparkles,
+  Trash2,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/apiClient';
 import {
+  DANGEROUS_GOODS_FLAGS,
+  DANGEROUS_GOODS_LABELS,
+  INTERNAL_PRODUCT_ATTRIBUTE_KEYS,
+  computePackageVolumeLabel,
+  extractDarazProductFields,
+  formatDangerousGoodsDisplay,
+  isDarazSupportedImageRef,
+  normalizeDangerousGoods,
+  parseDangerousGoodsFlags,
+  validateDarazListingFields,
+  type DangerousGoodsFlag,
+} from '../lib/darazFields';
+import { formatErrorMessage } from '../lib/formatError';
+import {
+  clearOwnedCollection,
   createListingDocument,
-  logActivity,
+  deleteListingDocument,
+  safeLogActivity,
   updateListingDocument,
+  updateProductDocument,
 } from '../services/firestoreService';
 import type {
+  AiFillListingFieldsResult,
+  AiSelectCategoryResult,
+  AiWebSource,
   MarketplaceAttribute,
   MarketplaceCategory,
   MarketplaceListing,
+  ProductAiMetadata,
   StoreConnection,
   UniversalProduct,
 } from '../types/domain';
+import { SecureMediaImage } from './SecureMediaImage';
 import { marketplaceLabel, StatusText } from './StatusText';
 
 interface ListingWorkflowViewProps {
@@ -29,6 +57,206 @@ interface ListingWorkflowViewProps {
   stores: StoreConnection[];
   listings: MarketplaceListing[];
   initialProductId?: string | null;
+}
+
+interface EditableFieldSnapshot {
+  listingTitle: string;
+  urduName: string;
+  brand: string;
+  listingPrice: string;
+  specialPrice: string;
+  listingStock: string;
+  sellerSku: string;
+  productVolume: string;
+  description: string;
+  highlightsText: string;
+  packageWeight: string;
+  packageLength: string;
+  packageWidth: string;
+  packageHeight: string;
+  dangerousGoods: string;
+  buyerPromotionImage: string;
+  videoUrl: string;
+}
+
+const DEDICATED_CORE_ATTR_KEYS = new Set([
+  'name',
+  'description',
+  'short_description',
+  'brand',
+  'SellerSku',
+  'price',
+  'quantity',
+  'special_price',
+]);
+
+const XML_TAG_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+
+function isDedicatedCoreAttr(attrName: string): boolean {
+  if (DEDICATED_CORE_ATTR_KEYS.has(attrName)) return true;
+  if (/^package_(weight|length|width|height)$/i.test(attrName)) return true;
+  return false;
+}
+
+function getSyncedFieldLabel(attrName: string): string | null {
+  const lower = attrName.toLowerCase();
+  if (lower === 'name_ur') return 'Synced with Urdu Name';
+  if (/^video(_?url)?$/i.test(attrName)) return 'Synced with Video URL';
+  if (/hazmat|dangerous/i.test(attrName)) return 'Synced with Dangerous Goods';
+  return null;
+}
+
+function isHazmatAttr(attrName: string): boolean {
+  return /hazmat|dangerous/i.test(attrName);
+}
+
+function isVideoAttr(attrName: string): boolean {
+  return /^video(_?url)?$/i.test(attrName);
+}
+
+function isSafeHttpUrl(url: string): boolean {
+  return /^https?:\/\//i.test((url || '').trim());
+}
+
+function stripInternalAttributes(
+  raw: Record<string, string | number | boolean> | undefined
+): Record<string, string | number | boolean> {
+  const out: Record<string, string | number | boolean> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k || INTERNAL_PRODUCT_ATTRIBUTE_KEYS.has(k)) continue;
+    if (v === undefined || v === null) continue;
+    if (typeof v === 'string' && v.trim() === '') continue;
+    if (typeof v === 'number' && !Number.isFinite(v)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function sanitizeScalarRecord(
+  raw: Record<string, string | number | boolean>,
+  maxKeys: number,
+  maxValueLen: number
+): Record<string, string | number | boolean> {
+  const out: Record<string, string | number | boolean> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= maxKeys) break;
+    if (!k || k.length > 80) continue;
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      if (!trimmed) continue;
+      out[k] = trimmed.slice(0, maxValueLen);
+      count += 1;
+    } else if (typeof v === 'number') {
+      if (!Number.isFinite(v)) continue;
+      out[k] = v;
+      count += 1;
+    } else if (typeof v === 'boolean') {
+      out[k] = v;
+      count += 1;
+    }
+  }
+  return out;
+}
+
+function matchHazmatOption(dangerousGoods: string, options: string[]): string | null {
+  const normalized = normalizeDangerousGoods(dangerousGoods);
+  const flags = parseDangerousGoodsFlags(normalized);
+
+  if (flags.length === 0) {
+    const exactNone = options.find((o) => /^none$/i.test(o.trim()));
+    if (exactNone) return exactNone;
+    const altNone = options.find((o) => /^(no|not applicable|n\/a|non[- ]?hazmat)$/i.test(o.trim()));
+    if (altNone) return altNone;
+    return null;
+  }
+
+  const exactNorm = options.find((o) => o.trim().toLowerCase() === normalized.toLowerCase());
+  if (exactNorm) return exactNorm;
+
+  const keywords = flags.map((f) => f.toLowerCase());
+  const allMatch = options.find((o) => {
+    const lower = o.toLowerCase();
+    return keywords.every((kw) => lower.includes(kw));
+  });
+  if (allMatch) return allMatch;
+
+  const firstMatch = options.find((o) => o.toLowerCase().includes(keywords[0]));
+  if (firstMatch) return firstMatch;
+
+  return null;
+}
+
+function ensureCategoryInList(
+  list: MarketplaceCategory[],
+  categoryId: string,
+  categoryName: string
+): MarketplaceCategory[] {
+  if (!categoryId) return list;
+  if (list.some((c) => c.id === categoryId)) return list;
+  return [
+    {
+      id: categoryId,
+      name: categoryName || categoryId,
+      path: categoryName || `Category ${categoryId}`,
+      leaf: true,
+    },
+    ...list,
+  ];
+}
+
+function buildStoreRef(store: StoreConnection, uid: string) {
+  return {
+    storeId: store.id,
+    ownerId: uid,
+    displayName: store.displayName,
+    marketplaceType: store.marketplaceType,
+    apiBaseUrl: store.apiBaseUrl,
+    appKey: store.appKey,
+    mode: store.mode,
+  };
+}
+
+function snapshotFromProduct(
+  product: UniversalProduct,
+  store: StoreConnection | null
+): EditableFieldSnapshot {
+  const f = extractDarazProductFields(product);
+  const adapted = product.aiMetadata?.marketplaceAdaptation;
+  const matchesStore =
+    adapted &&
+    store &&
+    (adapted.storeId === store.id || adapted.marketplaceType === store.marketplaceType);
+
+  return {
+    listingTitle: matchesStore && adapted.adaptedTitle ? adapted.adaptedTitle : f.title,
+    urduName: f.urduName,
+    brand: f.brand,
+    listingPrice: f.price > 0 ? String(f.price) : String(product.price ?? 0),
+    specialPrice: f.specialPrice > 0 ? String(f.specialPrice) : '',
+    listingStock: String(f.stock),
+    sellerSku: f.sellerSku,
+    productVolume: f.productVolume,
+    description: matchesStore && adapted.adaptedDescription ? adapted.adaptedDescription : f.description,
+    highlightsText: (
+      matchesStore && Array.isArray(adapted.adaptedBullets) && adapted.adaptedBullets.length > 0
+        ? adapted.adaptedBullets
+        : f.highlights
+    ).join('\n'),
+    packageWeight: f.packageWeight > 0 ? String(f.packageWeight) : '',
+    packageLength: f.packageLength > 0 ? String(f.packageLength) : '',
+    packageWidth: f.packageWidth > 0 ? String(f.packageWidth) : '',
+    packageHeight: f.packageHeight > 0 ? String(f.packageHeight) : '',
+    dangerousGoods: f.dangerousGoods || 'None',
+    buyerPromotionImage: f.buyerPromotionImage,
+    videoUrl: f.videoUrl,
+  };
+}
+
+function formatNumInput(value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return '';
+  return String(Math.round(value * 1000) / 1000);
 }
 
 export function ListingWorkflowView({
@@ -40,30 +268,82 @@ export function ListingWorkflowView({
   const { user } = useAuth();
   const [selectedProductId, setSelectedProductId] = useState(initialProductId || '');
   const [selectedStoreId, setSelectedStoreId] = useState('');
+  const [activeEditingListingId, setActiveEditingListingId] = useState<string | null>(null);
+  const [editTrigger, setEditTrigger] = useState(0);
 
+  // Category & attribute mapping
   const [categories, setCategories] = useState<MarketplaceCategory[]>([]);
+  const [categoryQuery, setCategoryQuery] = useState('');
   const [attributes, setAttributes] = useState<MarketplaceAttribute[]>([]);
   const [mappedCategoryId, setMappedCategoryId] = useState('');
   const [mappedCategoryName, setMappedCategoryName] = useState('');
   const [mappedAttributes, setMappedAttributes] = useState<Record<string, string | number | boolean>>({});
-  const [listingTitle, setListingTitle] = useState('');
-  const [listingPrice, setListingPrice] = useState('0');
-  const [listingStock, setListingStock] = useState('0');
 
-  const [loadingSchema, setLoadingSchema] = useState(false);
+  // Editable Daraz listing fields
+  const [listingTitle, setListingTitle] = useState('');
+  const [urduName, setUrduName] = useState('');
+  const [brand, setBrand] = useState('');
+  const [listingPrice, setListingPrice] = useState('0');
+  const [specialPrice, setSpecialPrice] = useState('');
+  const [listingStock, setListingStock] = useState('0');
+  const [sellerSku, setSellerSku] = useState('');
+  const [productVolume, setProductVolume] = useState('');
+  const [description, setDescription] = useState('');
+  const [highlightsText, setHighlightsText] = useState('');
+  const [packageWeight, setPackageWeight] = useState('');
+  const [packageLength, setPackageLength] = useState('');
+  const [packageWidth, setPackageWidth] = useState('');
+  const [packageHeight, setPackageHeight] = useState('');
+  const [dangerousGoods, setDangerousGoods] = useState('None');
+  const [buyerPromotionImage, setBuyerPromotionImage] = useState('');
+  const [videoUrl, setVideoUrl] = useState('');
+
+  // Async & AI status
+  const [loadingCategories, setLoadingCategories] = useState(false);
+  const [loadingAttributes, setLoadingAttributes] = useState(false);
+  const [aiPicking, setAiPicking] = useState(false);
+  const [aiFilling, setAiFilling] = useState(false);
+  const [aiNote, setAiNote] = useState('');
+  const [webSources, setWebSources] = useState<AiWebSource[]>([]);
+
+  // Publish & history action state
   const [userConfirmed, setUserConfirmed] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [checkingStatusId, setCheckingStatusId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmClearListings, setConfirmClearListings] = useState(false);
+  const [clearingListings, setClearingListings] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: 'success' | 'error' | 'info'; message: string } | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'draft' | 'published' | 'demo_published' | 'failed'>('all');
 
+  // Race-condition & duplicate-fetch guards
+  const runIdRef = useRef(0);
+  const autoMappedKeyRef = useRef('');
+  const skipNextAttrFetchRef = useRef('');
+  const editingListingRef = useRef<MarketplaceListing | null>(null);
+  const productsRef = useRef(products);
+  const storesRef = useRef(stores);
+  const listingsRef = useRef(listings);
+  productsRef.current = products;
+  storesRef.current = stores;
+  listingsRef.current = listings;
+
   useEffect(() => {
-    if (initialProductId) setSelectedProductId(initialProductId);
+    if (initialProductId) {
+      setSelectedProductId(initialProductId);
+      setActiveEditingListingId(null);
+      autoMappedKeyRef.current = '';
+    }
   }, [initialProductId]);
 
   const selectedProduct = products.find((p) => p.id === selectedProductId) || null;
   const selectedStore = stores.find((s) => s.id === selectedStoreId) || null;
+  const hasSelectedProduct = Boolean(selectedProduct);
+  const hasSelectedStore = Boolean(selectedStore);
+
   const existingListing =
     selectedProduct && selectedStore
       ? listings.find(
@@ -74,194 +354,1047 @@ export function ListingWorkflowView({
         ) || null
       : null;
 
-  useEffect(() => {
-    if (selectedProduct) {
-      const adapted = selectedProduct.aiMetadata?.marketplaceAdaptation;
-      const matchesStore =
-        adapted &&
-        selectedStore &&
-        (adapted.storeId === selectedStore.id ||
-          adapted.marketplaceType === selectedStore.marketplaceType);
-      setListingTitle(matchesStore && adapted.adaptedTitle ? adapted.adaptedTitle : selectedProduct.name);
-      setListingPrice(String(selectedProduct.price));
-      setListingStock(String(selectedProduct.stockQuantity));
-      setMappedAttributes({ ...(selectedProduct.attributes || {}), brand: selectedProduct.brand });
-    }
-  }, [selectedProductId, selectedStoreId]);
+  const activeEditingListing =
+    activeEditingListingId && selectedProduct && selectedStore
+      ? listings.find(
+          (l) =>
+            l.id === activeEditingListingId &&
+            l.productId === selectedProduct.id &&
+            l.storeId === selectedStore.id &&
+            !l.externalListingId
+        ) || null
+      : null;
 
+  const applySnapshot = (snap: EditableFieldSnapshot) => {
+    setListingTitle(snap.listingTitle);
+    setUrduName(snap.urduName);
+    setBrand(snap.brand);
+    setListingPrice(snap.listingPrice);
+    setSpecialPrice(snap.specialPrice);
+    setListingStock(snap.listingStock);
+    setSellerSku(snap.sellerSku);
+    setProductVolume(snap.productVolume);
+    setDescription(snap.description);
+    setHighlightsText(snap.highlightsText);
+    setPackageWeight(snap.packageWeight);
+    setPackageLength(snap.packageLength);
+    setPackageWidth(snap.packageWidth);
+    setPackageHeight(snap.packageHeight);
+    setDangerousGoods(snap.dangerousGoods);
+    setBuyerPromotionImage(snap.buyerPromotionImage);
+    setVideoUrl(snap.videoUrl);
+  };
+
+  const getCurrentSnapshot = (): EditableFieldSnapshot => ({
+    listingTitle,
+    urduName,
+    brand,
+    listingPrice,
+    specialPrice,
+    listingStock,
+    sellerSku,
+    productVolume,
+    description,
+    highlightsText,
+    packageWeight,
+    packageLength,
+    packageWidth,
+    packageHeight,
+    dangerousGoods,
+    buyerPromotionImage,
+    videoUrl,
+  });
+
+  const fetchStoreCategories = async (
+    store: StoreConnection,
+    uid: string,
+    query: string
+  ): Promise<MarketplaceCategory[]> => {
+    const res = await apiRequest<{ isDemoMock: boolean; categories: MarketplaceCategory[] }>(
+      `/api/adapters/${store.marketplaceType}/categories`,
+      {
+        method: 'POST',
+        body: {
+          store: buildStoreRef(store, uid),
+          query: (query || '').trim().slice(0, 200),
+        },
+      }
+    );
+    return Array.isArray(res.categories) ? res.categories : [];
+  };
+
+  const fetchCategoryAttributes = async (
+    store: StoreConnection,
+    uid: string,
+    categoryId: string
+  ): Promise<MarketplaceAttribute[]> => {
+    const res = await apiRequest<{ isDemoMock: boolean; attributes: MarketplaceAttribute[] }>(
+      `/api/adapters/${store.marketplaceType}/attributes`,
+      {
+        method: 'POST',
+        body: {
+          store: buildStoreRef(store, uid),
+          categoryId,
+        },
+      }
+    );
+    return Array.isArray(res.attributes) ? res.attributes : [];
+  };
+
+  const runAiFillAttributes = async (
+    store: StoreConnection,
+    product: UniversalProduct,
+    categoryName: string,
+    fetchedAttrs: MarketplaceAttribute[],
+    snapshot: EditableFieldSnapshot,
+    snapshotMapped: Record<string, string | number | boolean>,
+    runId: number
+  ) => {
+    if (!user || !categoryName.trim()) return;
+    setAiFilling(true);
+    try {
+      const sanitizedProdAttrs = sanitizeScalarRecord(product.attributes || {}, 60, 1000);
+      const sanitizedExisting = sanitizeScalarRecord(stripInternalAttributes(snapshotMapped), 100, 1000);
+      const payload = {
+        storeId: store.id,
+        categoryName: categoryName.trim().slice(0, 300),
+        imageRefs: (product.images || []).slice(0, 2),
+        product: {
+          name: (snapshot.listingTitle || product.name || '').trim().slice(0, 300),
+          description: (snapshot.description || product.description || '').slice(0, 10000),
+          brand: (snapshot.brand || product.brand || '').trim().slice(0, 120),
+          sku: (snapshot.sellerSku || product.sku || '').trim().slice(0, 80),
+          price: Math.max(0, Number(snapshot.listingPrice) || product.price || 0),
+          currency: (product.currency || 'PKR').slice(0, 10),
+          stockQuantity: Math.max(0, Math.floor(Number(snapshot.listingStock) || product.stockQuantity || 0)),
+          weight: Math.max(0, Number(snapshot.packageWeight) || product.weight || 0),
+          dimensions: {
+            length: Math.max(0, Number(snapshot.packageLength) || product.dimensions?.length || 0),
+            width: Math.max(0, Number(snapshot.packageWidth) || product.dimensions?.width || 0),
+            height: Math.max(0, Number(snapshot.packageHeight) || product.dimensions?.height || 0),
+            unit: 'cm' as const,
+          },
+          attributes: sanitizedProdAttrs,
+        },
+        attributes: fetchedAttrs.slice(0, 80).map((a) => ({
+          name: a.name,
+          label: a.label,
+          required: Boolean(a.required),
+          inputType: a.inputType,
+          ...(Array.isArray(a.options) && a.options.length > 0 ? { options: a.options.slice(0, 500) } : {}),
+        })),
+        existingValues: sanitizedExisting,
+      };
+
+      const res = await apiRequest<AiFillListingFieldsResult>('/api/ai/fill-listing-fields', {
+        method: 'POST',
+        body: payload,
+      });
+
+      if (runId !== runIdRef.current) return;
+
+      const aiMapped = stripInternalAttributes(res.mappedAttributes || {});
+      const lf = res.listingFields || {};
+
+      // Fill blank/zero editable Daraz fields without clobbering existing user values
+      const nextUrdu = !snapshot.urduName.trim() && lf.urduName?.trim() ? lf.urduName.trim() : snapshot.urduName;
+      const nextBrand = !snapshot.brand.trim() && lf.brand?.trim() ? lf.brand.trim() : snapshot.brand;
+      const nextDesc = !snapshot.description.trim() && lf.description?.trim() ? lf.description.trim() : snapshot.description;
+      const nextHighlights =
+        !snapshot.highlightsText.trim() && Array.isArray(lf.highlights) && lf.highlights.length > 0
+          ? lf.highlights.map((h) => String(h).trim()).filter(Boolean).join('\n')
+          : snapshot.highlightsText;
+      const nextWeight =
+        !(Number(snapshot.packageWeight) > 0) && lf.packageWeight && lf.packageWeight > 0
+          ? formatNumInput(lf.packageWeight)
+          : snapshot.packageWeight;
+      const nextLength =
+        !(Number(snapshot.packageLength) > 0) && lf.packageLength && lf.packageLength > 0
+          ? formatNumInput(lf.packageLength)
+          : snapshot.packageLength;
+      const nextWidth =
+        !(Number(snapshot.packageWidth) > 0) && lf.packageWidth && lf.packageWidth > 0
+          ? formatNumInput(lf.packageWidth)
+          : snapshot.packageWidth;
+      const nextHeight =
+        !(Number(snapshot.packageHeight) > 0) && lf.packageHeight && lf.packageHeight > 0
+          ? formatNumInput(lf.packageHeight)
+          : snapshot.packageHeight;
+      const nextVolume =
+        !snapshot.productVolume.trim() && lf.productVolume?.trim()
+          ? lf.productVolume.trim()
+          : snapshot.productVolume;
+      const nextSku =
+        !snapshot.sellerSku.trim() && lf.sellerSku?.trim() ? lf.sellerSku.trim() : snapshot.sellerSku;
+      const nextDangerous =
+        lf.dangerousGoods?.trim() && normalizeDangerousGoods(snapshot.dangerousGoods) === 'None'
+          ? normalizeDangerousGoods(lf.dangerousGoods)
+          : normalizeDangerousGoods(snapshot.dangerousGoods || 'None');
+
+      if (nextUrdu !== snapshot.urduName) setUrduName(nextUrdu);
+      if (nextBrand !== snapshot.brand) setBrand(nextBrand);
+      if (nextDesc !== snapshot.description) setDescription(nextDesc);
+      if (nextHighlights !== snapshot.highlightsText) setHighlightsText(nextHighlights);
+      if (nextWeight !== snapshot.packageWeight) setPackageWeight(nextWeight);
+      if (nextLength !== snapshot.packageLength) setPackageLength(nextLength);
+      if (nextWidth !== snapshot.packageWidth) setPackageWidth(nextWidth);
+      if (nextHeight !== snapshot.packageHeight) setPackageHeight(nextHeight);
+      if (nextVolume !== snapshot.productVolume) setProductVolume(nextVolume);
+      if (nextSku !== snapshot.sellerSku) setSellerSku(nextSku);
+      if (nextDangerous !== snapshot.dangerousGoods) setDangerousGoods(nextDangerous);
+
+      setMappedAttributes((prev) => {
+        const merged = { ...prev, ...aiMapped };
+        if (nextBrand.trim()) merged.brand = nextBrand.trim();
+        for (const attr of fetchedAttrs) {
+          const existing = merged[attr.name];
+          const isEmpty = existing === undefined || existing === null || String(existing).trim() === '';
+          if (attr.name.toLowerCase() === 'name_ur' && isEmpty && nextUrdu.trim()) {
+            merged[attr.name] = nextUrdu.trim();
+          } else if (isVideoAttr(attr.name) && isEmpty && snapshot.videoUrl.trim()) {
+            merged[attr.name] = snapshot.videoUrl.trim();
+          } else if (isHazmatAttr(attr.name) && isEmpty) {
+            if (attr.inputType === 'select' && Array.isArray(attr.options) && attr.options.length > 0) {
+              const matched = matchHazmatOption(nextDangerous, attr.options);
+              if (matched) merged[attr.name] = matched;
+            } else {
+              merged[attr.name] = nextDangerous;
+            }
+          }
+        }
+        return merged;
+      });
+
+      const validSources = Array.isArray(res.webSources)
+        ? res.webSources.filter((s) => s && typeof s.url === 'string' && isSafeHttpUrl(s.url))
+        : [];
+      if (validSources.length > 0) {
+        setWebSources(validSources.slice(0, 12));
+      }
+
+      const filledAttrCount = Object.keys(aiMapped).length;
+      const modelTag = res.modelUsed ? ` (${res.modelUsed})` : '';
+      const srcTag = validSources.length > 0 ? ` using ${validSources.length} web source(s)` : '';
+      setAiNote((prev) => {
+        const prefix = prev ? `${prev} · ` : '';
+        return `${prefix}AI filled ${filledAttrCount} attribute(s) for "${categoryName}"${srcTag}${modelTag}.`;
+      });
+    } catch (err) {
+      if (runId !== runIdRef.current) return;
+      setFeedback({
+        tone: 'error',
+        message: `AI attribute fill failed: ${formatErrorMessage(err, 'Could not auto-fill attributes.')}`,
+      });
+    } finally {
+      if (runId === runIdRef.current) {
+        setAiFilling(false);
+      }
+    }
+  };
+
+  const handleAiPickCategoryAndFill = async (opts?: {
+    store?: StoreConnection;
+    product?: UniversalProduct;
+    snapshot?: EditableFieldSnapshot;
+    mapped?: Record<string, string | number | boolean>;
+    title?: string;
+  }) => {
+    const store = opts?.store || selectedStore;
+    const product = opts?.product || selectedProduct;
+    if (!user || !store || !product) return;
+
+    const snapshot = opts?.snapshot || getCurrentSnapshot();
+    const baseMapped = opts?.mapped || mappedAttributes;
+    const runId = ++runIdRef.current;
+
+    setAiPicking(true);
+    setLoadingCategories(true);
+    setFeedback(null);
+    setAiNote('');
+
+    try {
+      const titleToSearch = (opts?.title || snapshot.listingTitle || product.name || '').trim().slice(0, 120);
+      setCategoryQuery(titleToSearch);
+
+      let cats = titleToSearch ? await fetchStoreCategories(store, user.uid, titleToSearch) : [];
+      if (runId !== runIdRef.current) return;
+
+      if (cats.length === 0 && titleToSearch) {
+        const shortQuery = titleToSearch.split(/\s+/).filter(Boolean).slice(0, 3).join(' ');
+        if (shortQuery && shortQuery !== titleToSearch) {
+          cats = await fetchStoreCategories(store, user.uid, shortQuery);
+          if (runId !== runIdRef.current) return;
+        }
+      }
+
+      if (cats.length === 0) {
+        cats = await fetchStoreCategories(store, user.uid, '');
+        if (runId !== runIdRef.current) return;
+      }
+
+      setCategories(cats);
+      setLoadingCategories(false);
+
+      if (cats.length === 0) {
+        setFeedback({
+          tone: 'error',
+          message: `No categories were returned by ${store.displayName}. Verify your store connection or search with a different keyword.`,
+        });
+        return;
+      }
+
+      let picked: MarketplaceCategory | undefined;
+      let pickReason = '';
+      let pickModel = '';
+
+      if (cats.length === 1) {
+        picked = cats[0];
+        pickReason = 'Only matching category returned.';
+      } else {
+        try {
+          const aiPick = await apiRequest<AiSelectCategoryResult>('/api/ai/select-category', {
+            method: 'POST',
+            body: {
+              storeId: store.id,
+              productTitle: (snapshot.listingTitle || product.name || '').trim().slice(0, 300),
+              description: (snapshot.description || product.description || '').slice(0, 4000),
+              brand: (snapshot.brand || product.brand || '').trim().slice(0, 120),
+              imageRefs: (product.images || []).slice(0, 1),
+              candidates: cats.slice(0, 150).map((c) => ({
+                id: c.id,
+                name: c.name,
+                path: c.path,
+                leaf: c.leaf,
+              })),
+            },
+          });
+          if (runId !== runIdRef.current) return;
+          picked = cats.find((c) => c.id === aiPick.categoryId);
+          pickReason = aiPick.reason || '';
+          pickModel = aiPick.modelUsed || '';
+        } catch (err) {
+          if (runId !== runIdRef.current) return;
+          setMappedCategoryId('');
+          setMappedCategoryName('');
+          setFeedback({
+            tone: 'error',
+            message: `AI category selection failed: ${formatErrorMessage(err, 'Select a category manually from the dropdown below.')}`,
+          });
+          return;
+        }
+      }
+
+      if (!picked) {
+        setMappedCategoryId('');
+        setMappedCategoryName('');
+        setFeedback({
+          tone: 'info',
+          message: 'AI could not match an exact category from the dropdown. Please choose one manually.',
+        });
+        return;
+      }
+
+      skipNextAttrFetchRef.current = `${store.id}:${picked.id}`;
+      setMappedCategoryId(picked.id);
+      setMappedCategoryName(picked.name);
+      setAiNote(
+        `AI selected "${picked.path}"${pickReason ? ` — ${pickReason}` : ''}${pickModel ? ` (${pickModel})` : ''}`
+      );
+      setAiPicking(false);
+
+      setLoadingAttributes(true);
+      let fetchedAttrs: MarketplaceAttribute[] = [];
+      try {
+        fetchedAttrs = await fetchCategoryAttributes(store, user.uid, picked.id);
+        if (runId !== runIdRef.current) return;
+        setAttributes(fetchedAttrs);
+      } catch (err) {
+        if (runId !== runIdRef.current) return;
+        setAttributes([]);
+        setFeedback({
+          tone: 'error',
+          message: `Failed to load category attributes: ${formatErrorMessage(err)}`,
+        });
+        return;
+      } finally {
+        if (runId === runIdRef.current) {
+          setLoadingAttributes(false);
+        }
+      }
+
+      await runAiFillAttributes(store, product, picked.name, fetchedAttrs, snapshot, baseMapped, runId);
+    } catch (err) {
+      if (runId !== runIdRef.current) return;
+      setFeedback({
+        tone: 'error',
+        message: formatErrorMessage(err, 'Failed to search categories or auto-fill listing fields.'),
+      });
+    } finally {
+      if (runId === runIdRef.current) {
+        setLoadingCategories(false);
+        setAiPicking(false);
+      }
+    }
+  };
+
+  // Hydrate fields & trigger AI category search/pick/fill when (product, store) changes
   useEffect(() => {
-    if (!user || !selectedStore) {
+    const product = productsRef.current.find((p) => p.id === selectedProductId) || null;
+    const store = storesRef.current.find((s) => s.id === selectedStoreId) || null;
+
+    const pendingEdit =
+      editingListingRef.current &&
+      product &&
+      store &&
+      editingListingRef.current.productId === product.id &&
+      editingListingRef.current.storeId === store.id
+        ? editingListingRef.current
+        : null;
+    if (pendingEdit) {
+      editingListingRef.current = null;
+    }
+
+    if (!product) {
+      setWebSources([]);
+    }
+
+    if (product && !store) {
+      const snap = snapshotFromProduct(product, null);
+      applySnapshot(snap);
+      const clean = stripInternalAttributes(product.attributes);
+      if (snap.brand.trim()) clean.brand = snap.brand.trim();
+      setMappedAttributes(clean);
+      setWebSources(
+        Array.isArray(product.aiMetadata?.webSources)
+          ? product.aiMetadata.webSources.filter((s) => isSafeHttpUrl(s.url))
+          : []
+      );
       setCategories([]);
+      setAttributes([]);
+      setMappedCategoryId('');
+      setMappedCategoryName('');
+      return;
+    }
+
+    if (!user || !store) {
+      setCategories([]);
+      setAttributes([]);
+      setMappedCategoryId('');
+      setMappedCategoryName('');
+      return;
+    }
+
+    // Store selected, no product yet: load initial category list
+    if (!product) {
+      const runId = ++runIdRef.current;
+      setLoadingCategories(true);
+      setMappedCategoryId('');
+      setMappedCategoryName('');
+      setAttributes([]);
+      setCategoryQuery('');
+      fetchStoreCategories(store, user.uid, '')
+        .then((cats) => {
+          if (runId !== runIdRef.current) return;
+          setCategories(cats);
+        })
+        .catch((err) => {
+          if (runId !== runIdRef.current) return;
+          setFeedback({
+            tone: 'error',
+            message: `Failed to load marketplace categories: ${formatErrorMessage(err)}`,
+          });
+        })
+        .finally(() => {
+          if (runId === runIdRef.current) setLoadingCategories(false);
+        });
+      return;
+    }
+
+    // Both product and store selected
+    const baseSnap = snapshotFromProduct(product, store);
+    const liveExisting =
+      listingsRef.current.find(
+        (l) => l.productId === product.id && l.storeId === store.id && Boolean(l.externalListingId)
+      ) || null;
+    const restoredListing = pendingEdit || liveExisting;
+
+    setWebSources(
+      Array.isArray(product.aiMetadata?.webSources)
+        ? product.aiMetadata.webSources.filter((s) => isSafeHttpUrl(s.url))
+        : []
+    );
+
+    if (restoredListing) {
+      const restoredSnap: EditableFieldSnapshot = {
+        ...baseSnap,
+        listingTitle: restoredListing.listingTitle || baseSnap.listingTitle,
+        listingPrice: String(restoredListing.listingPrice),
+        listingStock: String(restoredListing.listingStock),
+        brand:
+          baseSnap.brand ||
+          (typeof restoredListing.mappedAttributes?.brand === 'string'
+            ? restoredListing.mappedAttributes.brand.trim()
+            : ''),
+      };
+      applySnapshot(restoredSnap);
+      const restoredMapped = stripInternalAttributes({
+        ...stripInternalAttributes(product.attributes),
+        ...stripInternalAttributes(restoredListing.mappedAttributes),
+      });
+      if (restoredSnap.brand.trim()) restoredMapped.brand = restoredSnap.brand.trim();
+      setMappedAttributes(restoredMapped);
+      setUserConfirmed(false);
+
+      const catId = restoredListing.mappedCategoryId || '';
+      const catName = restoredListing.mappedCategoryName || '';
+      setMappedCategoryId(catId);
+      setMappedCategoryName(catName);
+      if (!catId) setAttributes([]);
+
+      if (pendingEdit?.errorMessage) {
+        setFeedback({
+          tone: 'info',
+          message: `Loaded listing to fix: ${formatErrorMessage(pendingEdit.errorMessage)}`,
+        });
+      }
+
+      const runId = ++runIdRef.current;
+      const searchSeed = (catName || restoredSnap.listingTitle || product.name || '').trim().slice(0, 120);
+      setCategoryQuery(searchSeed);
+      setLoadingCategories(true);
+      fetchStoreCategories(store, user.uid, searchSeed)
+        .then((cats) => {
+          if (runId !== runIdRef.current) return;
+          setCategories(ensureCategoryInList(cats, catId, catName));
+        })
+        .catch((err) => {
+          if (runId !== runIdRef.current) return;
+          if (catId) setCategories(ensureCategoryInList([], catId, catName));
+          setFeedback({
+            tone: 'error',
+            message: `Failed to load marketplace categories: ${formatErrorMessage(err)}`,
+          });
+        })
+        .finally(() => {
+          if (runId === runIdRef.current) setLoadingCategories(false);
+        });
+      return;
+    }
+
+    // Fresh (product, store) mapping
+    applySnapshot(baseSnap);
+    const freshMapped = stripInternalAttributes(product.attributes);
+    if (baseSnap.brand.trim()) freshMapped.brand = baseSnap.brand.trim();
+    setMappedAttributes(freshMapped);
+    setMappedCategoryId('');
+    setMappedCategoryName('');
+    setAttributes([]);
+    setUserConfirmed(false);
+
+    const pairKey = `${product.id}:${store.id}`;
+    if (autoMappedKeyRef.current !== pairKey) {
+      autoMappedKeyRef.current = pairKey;
+      void handleAiPickCategoryAndFill({
+        store,
+        product,
+        snapshot: baseSnap,
+        mapped: freshMapped,
+        title: baseSnap.listingTitle || product.name,
+      });
+    } else {
+      const runId = ++runIdRef.current;
+      const searchSeed = (baseSnap.listingTitle || product.name || '').trim().slice(0, 120);
+      setCategoryQuery(searchSeed);
+      setLoadingCategories(true);
+      fetchStoreCategories(store, user.uid, searchSeed)
+        .then((cats) => {
+          if (runId !== runIdRef.current) return;
+          setCategories(cats);
+        })
+        .catch((err) => {
+          if (runId !== runIdRef.current) return;
+          setFeedback({
+            tone: 'error',
+            message: `Failed to load marketplace categories: ${formatErrorMessage(err)}`,
+          });
+        })
+        .finally(() => {
+          if (runId === runIdRef.current) setLoadingCategories(false);
+        });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedProductId, selectedStoreId, hasSelectedProduct, hasSelectedStore, user?.uid, editTrigger]);
+
+  // Fetch category attributes when user manually changes mappedCategoryId (or restores a listing)
+  useEffect(() => {
+    const store = storesRef.current.find((s) => s.id === selectedStoreId) || null;
+    if (!user || !store || !mappedCategoryId) {
       setAttributes([]);
       return;
     }
 
+    const skipKey = `${store.id}:${mappedCategoryId}`;
+    if (skipNextAttrFetchRef.current === skipKey) {
+      skipNextAttrFetchRef.current = '';
+      return;
+    }
+
     let cancelled = false;
-    setLoadingSchema(true);
-    setMappedCategoryId('');
-    setMappedCategoryName('');
-    setAttributes([]);
-
-    apiRequest<{ isDemoMock: boolean; categories: MarketplaceCategory[] }>(
-      `/api/adapters/${selectedStore.marketplaceType}/categories`,
-      {
-        method: 'POST',
-        body: {
-          store: {
-            storeId: selectedStore.id,
-            ownerId: user.uid,
-            displayName: selectedStore.displayName,
-            marketplaceType: selectedStore.marketplaceType,
-            apiBaseUrl: selectedStore.apiBaseUrl,
-            appKey: selectedStore.appKey,
-            mode: selectedStore.mode,
-          },
-          query: selectedProduct?.category || '',
-        },
-      }
-    )
-      .then((res) => {
-        if (cancelled) return;
-        setCategories(res.categories);
-        if (res.categories[0]) {
-          setMappedCategoryId(res.categories[0].id);
-          setMappedCategoryName(res.categories[0].name);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setFeedback({
-            tone: 'error',
-            message: err instanceof Error ? err.message : 'Failed to load marketplace categories.',
-          });
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingSchema(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedStoreId, user?.uid]);
-
-  useEffect(() => {
-    if (!user || !selectedStore || !mappedCategoryId) return;
-    let cancelled = false;
-    apiRequest<{ isDemoMock: boolean; attributes: MarketplaceAttribute[] }>(
-      `/api/adapters/${selectedStore.marketplaceType}/attributes`,
-      {
-        method: 'POST',
-        body: {
-          store: {
-            storeId: selectedStore.id,
-            ownerId: user.uid,
-            displayName: selectedStore.displayName,
-            marketplaceType: selectedStore.marketplaceType,
-            apiBaseUrl: selectedStore.apiBaseUrl,
-            appKey: selectedStore.appKey,
-            mode: selectedStore.mode,
-          },
-          categoryId: mappedCategoryId,
-        },
-      }
-    )
-      .then((res) => {
-        if (!cancelled) setAttributes(res.attributes);
+    setLoadingAttributes(true);
+    fetchCategoryAttributes(store, user.uid, mappedCategoryId)
+      .then((fetched) => {
+        if (!cancelled) setAttributes(fetched);
       })
       .catch((err) => {
         if (!cancelled) {
           setAttributes([]);
           setFeedback({
             tone: 'error',
-            message: err instanceof Error ? err.message : 'Failed to load category attributes.',
+            message: `Failed to load category attributes: ${formatErrorMessage(err)}`,
           });
         }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingAttributes(false);
       });
+
     return () => {
       cancelled = true;
     };
-  }, [mappedCategoryId, selectedStoreId]);
+  }, [mappedCategoryId, selectedStoreId, user?.uid]);
 
-  // Validation Checks
+  // When attributes load, fill EMPTY synced slots (and always keep hidden `brand` in sync)
+  useEffect(() => {
+    if (attributes.length === 0) return;
+    setMappedAttributes((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const attr of attributes) {
+        const lower = attr.name.toLowerCase();
+        const current = prev[attr.name];
+        const isEmpty = current === undefined || current === null || String(current).trim() === '';
+        if (lower === 'brand') {
+          const val = brand.trim();
+          if (val && prev[attr.name] !== val) {
+            next[attr.name] = val;
+            changed = true;
+          }
+        } else if (lower === 'name_ur' && isEmpty && urduName.trim()) {
+          next[attr.name] = urduName.trim();
+          changed = true;
+        } else if (isVideoAttr(attr.name) && isEmpty && videoUrl.trim()) {
+          next[attr.name] = videoUrl.trim();
+          changed = true;
+        } else if (isHazmatAttr(attr.name) && isEmpty) {
+          if (attr.inputType === 'select' && Array.isArray(attr.options) && attr.options.length > 0) {
+            const matched = matchHazmatOption(dangerousGoods, attr.options);
+            if (matched) {
+              next[attr.name] = matched;
+              changed = true;
+            }
+          } else {
+            next[attr.name] = normalizeDangerousGoods(dangerousGoods);
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+    // Only fill empty slots when attribute schema arrives; explicit edits sync via field handlers
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attributes]);
+
+  // Dedicated field change handlers that sync matching Daraz attribute keys
+  const handleBrandChange = (value: string) => {
+    setBrand(value);
+    setMappedAttributes((prev) => {
+      const next: Record<string, string | number | boolean> = { ...prev, brand: value.trim() };
+      for (const attr of attributes) {
+        if (attr.name.toLowerCase() === 'brand') {
+          next[attr.name] = value.trim();
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleUrduNameChange = (value: string) => {
+    setUrduName(value);
+    const matching = attributes.filter((a) => a.name.toLowerCase() === 'name_ur');
+    if (matching.length > 0) {
+      setMappedAttributes((prev) => {
+        const next = { ...prev };
+        for (const attr of matching) next[attr.name] = value.trim();
+        return next;
+      });
+    }
+  };
+
+  const handleVideoUrlChange = (value: string) => {
+    setVideoUrl(value);
+    const matching = attributes.filter((a) => isVideoAttr(a.name));
+    if (matching.length > 0) {
+      setMappedAttributes((prev) => {
+        const next = { ...prev };
+        for (const attr of matching) next[attr.name] = value.trim();
+        return next;
+      });
+    }
+  };
+
+  const syncHazmatToAttributes = (nextDangerous: string) => {
+    const matching = attributes.filter((a) => isHazmatAttr(a.name));
+    if (matching.length === 0) return;
+    setMappedAttributes((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const attr of matching) {
+        if (attr.inputType === 'select' && Array.isArray(attr.options) && attr.options.length > 0) {
+          const matched = matchHazmatOption(nextDangerous, attr.options);
+          if (matched && prev[attr.name] !== matched) {
+            next[attr.name] = matched;
+            changed = true;
+          }
+        } else if (prev[attr.name] !== nextDangerous) {
+          next[attr.name] = nextDangerous;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  };
+
+  const handleToggleDangerousGoods = (flag: DangerousGoodsFlag | 'None') => {
+    if (flag === 'None') {
+      setDangerousGoods('None');
+      syncHazmatToAttributes('None');
+      return;
+    }
+    const current = new Set(parseDangerousGoodsFlags(dangerousGoods));
+    if (current.has(flag)) {
+      current.delete(flag);
+    } else {
+      current.add(flag);
+    }
+    const ordered = DANGEROUS_GOODS_FLAGS.filter((f) => current.has(f));
+    const nextValue = ordered.length === 0 ? 'None' : ordered.join(',');
+    setDangerousGoods(nextValue);
+    syncHazmatToAttributes(nextValue);
+  };
+
+  const handleSearchCategories = async (queryOverride?: string) => {
+    if (!user || !selectedStore) return;
+    const q = (queryOverride !== undefined ? queryOverride : categoryQuery).trim();
+    const runId = ++runIdRef.current;
+    setLoadingCategories(true);
+    setFeedback(null);
+    try {
+      const cats = await fetchStoreCategories(selectedStore, user.uid, q);
+      if (runId !== runIdRef.current) return;
+      setCategories(cats);
+      if (mappedCategoryId && !cats.some((c) => c.id === mappedCategoryId)) {
+        setMappedCategoryId('');
+        setMappedCategoryName('');
+        setAttributes([]);
+      }
+      if (cats.length === 0) {
+        setFeedback({
+          tone: 'info',
+          message: `No categories matched "${q}". Try a shorter keyword or leave the search blank.`,
+        });
+      }
+    } catch (err) {
+      if (runId !== runIdRef.current) return;
+      setFeedback({
+        tone: 'error',
+        message: `Category search failed: ${formatErrorMessage(err)}`,
+      });
+    } finally {
+      if (runId === runIdRef.current) setLoadingCategories(false);
+    }
+  };
+
+  const handleAiFillCurrentCategory = async () => {
+    if (!selectedStore || !selectedProduct || !mappedCategoryName) return;
+    const runId = ++runIdRef.current;
+    setFeedback(null);
+    await runAiFillAttributes(
+      selectedStore,
+      selectedProduct,
+      mappedCategoryName,
+      attributes,
+      getCurrentSnapshot(),
+      mappedAttributes,
+      runId
+    );
+  };
+
+  const buildUpdatedProductPayload = (base: UniversalProduct): {
+    updates: Partial<Omit<UniversalProduct, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>>;
+    mergedProduct: UniversalProduct;
+  } => {
+    const numericPrice = Math.max(0, Number(listingPrice) || 0);
+    const numericStock = Math.max(0, Math.floor(Number(listingStock) || 0));
+    const parsedSpecial = specialPrice.trim() !== '' ? Number(specialPrice) : 0;
+    const validSpecial = Number.isFinite(parsedSpecial) && parsedSpecial > 0 ? parsedSpecial : 0;
+    const numericWeight = Math.max(0, Number(packageWeight) || 0);
+    const numericLength = Math.max(0, Number(packageLength) || 0);
+    const numericWidth = Math.max(0, Number(packageWidth) || 0);
+    const numericHeight = Math.max(0, Number(packageHeight) || 0);
+    const cleanBrand = brand.trim().slice(0, 120);
+    const cleanSku = sellerSku.trim().slice(0, 80) || base.sku;
+    const cleanDesc = description.trim().slice(0, 10000);
+    const cleanUrdu = urduName.trim().slice(0, 250);
+    const cleanVolume = productVolume.trim().slice(0, 120);
+    const cleanPromo = buyerPromotionImage.trim().slice(0, 500);
+    const cleanVideo = videoUrl.trim().slice(0, 500);
+    const cleanDangerous = normalizeDangerousGoods(dangerousGoods);
+    const highlights = highlightsText
+      .split('\n')
+      .map((h) => h.replace(/^[•\-*]\s*/, '').trim())
+      .filter(Boolean)
+      .slice(0, 15);
+
+    const nextAttrs: Record<string, string | number | boolean> = { ...(base.attributes || {}) };
+    delete nextAttrs.urduName;
+    delete nextAttrs.specialPrice;
+    delete nextAttrs.productVolume;
+    delete nextAttrs.buyerPromotionImage;
+    delete nextAttrs.videoUrl;
+    if (cleanUrdu) nextAttrs.urduName = cleanUrdu;
+    if (validSpecial > 0) nextAttrs.specialPrice = validSpecial;
+    if (cleanVolume) nextAttrs.productVolume = cleanVolume;
+    if (cleanPromo) nextAttrs.buyerPromotionImage = cleanPromo;
+    if (cleanVideo) nextAttrs.videoUrl = cleanVideo;
+    nextAttrs.dangerousGoods = cleanDangerous;
+
+    const prevMeta = base.aiMetadata;
+    const nextMeta: ProductAiMetadata = prevMeta
+      ? {
+          ...prevMeta,
+          highlights,
+          dangerousGoods: cleanDangerous,
+          ...(webSources.length > 0 ? { webSources: webSources.slice(0, 12) } : {}),
+        }
+      : {
+          keyFeatures: [],
+          searchKeywords: [],
+          highlights,
+          suggestedCategory: '',
+          missingInfoQuestions: [],
+          missingInfoConfirmed: true,
+          dangerousGoods: cleanDangerous,
+          ...(webSources.length > 0 ? { webSources: webSources.slice(0, 12) } : {}),
+        };
+
+    if (cleanUrdu) nextMeta.urduName = cleanUrdu;
+    else delete nextMeta.urduName;
+    if (validSpecial > 0) nextMeta.specialPrice = validSpecial;
+    else delete nextMeta.specialPrice;
+    if (cleanVolume) nextMeta.productVolume = cleanVolume;
+    else delete nextMeta.productVolume;
+    if (cleanPromo) nextMeta.buyerPromotionImage = cleanPromo;
+    else delete nextMeta.buyerPromotionImage;
+    if (cleanVideo) nextMeta.videoUrl = cleanVideo;
+    else delete nextMeta.videoUrl;
+
+    const updates: Partial<Omit<UniversalProduct, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>> = {
+      brand: cleanBrand,
+      sku: cleanSku,
+      price: numericPrice,
+      stockQuantity: numericStock,
+      description: cleanDesc,
+      weight: numericWeight,
+      dimensions: {
+        length: numericLength,
+        width: numericWidth,
+        height: numericHeight,
+        unit: 'cm',
+      },
+      attributes: nextAttrs,
+      aiMetadata: nextMeta,
+    };
+
+    return {
+      updates,
+      mergedProduct: { ...base, ...updates },
+    };
+  };
+
+  const buildPublishMappedAttributes = (
+    store: StoreConnection
+  ): Record<string, string | number | boolean> => {
+    const cleaned = stripInternalAttributes(mappedAttributes);
+    if (brand.trim()) cleaned.brand = brand.trim();
+
+    if (store.marketplaceType === 'daraz') {
+      const allowedAttrNames = new Set(attributes.map((a) => a.name));
+      const filtered: Record<string, string | number | boolean> = {};
+      for (const [k, v] of Object.entries(cleaned)) {
+        if (!XML_TAG_NAME_RE.test(k)) continue;
+        if (allowedAttrNames.size > 0 && k !== 'brand' && !allowedAttrNames.has(k)) continue;
+        filtered[k] = v;
+      }
+      return sanitizeScalarRecord(filtered, 100, 1000);
+    }
+
+    return sanitizeScalarRecord(cleaned, 100, 1000);
+  };
+
+  // Strict Validation Gate
   const validationErrors: string[] = [];
   if (!selectedProduct) validationErrors.push('Select a universal product.');
   if (!selectedStore) validationErrors.push('Select a destination store.');
-  if (selectedStore && selectedStore.status === 'disconnected') {
-    validationErrors.push('Selected store is disconnected. Test or reconnect it in Store Connections.');
+  if (selectedStore && (selectedStore.status === 'disconnected' || selectedStore.status === 'error')) {
+    validationErrors.push(
+      `Selected store is ${selectedStore.status}. Test or reconnect it in Store Connections.`
+    );
   }
-  if (!listingTitle.trim()) validationErrors.push('Listing title cannot be empty.');
-  if ((Number(listingPrice) || 0) <= 0) validationErrors.push('Listing price must be greater than 0.');
-  if (!mappedCategoryId) validationErrors.push('Select a destination marketplace category.');
-  for (const attr of attributes) {
-    if (attr.required) {
-      const val = mappedAttributes[attr.name];
-      if (val === undefined || val === null || String(val).trim() === '') {
-        validationErrors.push(`Required attribute missing: ${attr.label}`);
+
+  if (selectedProduct && selectedStore) {
+    if (selectedStore.marketplaceType === 'daraz') {
+      const parsedSpecial = specialPrice.trim() !== '' ? Number(specialPrice) : 0;
+      const parsedStock = listingStock.trim() === '' ? -1 : Number(listingStock);
+      validationErrors.push(
+        ...validateDarazListingFields({
+          title: listingTitle,
+          mappedCategoryId,
+          brand,
+          requireExplicitBrand: true,
+          price: Number(listingPrice) || 0,
+          specialPrice: parsedSpecial,
+          stock: parsedStock,
+          sellerSku,
+          variantSkus: selectedProduct.variants?.map((v) => v.sku),
+          description,
+          images: selectedProduct.images || [],
+          packageWeight: Number(packageWeight) || 0,
+          packageLength: Number(packageLength) || 0,
+          packageWidth: Number(packageWidth) || 0,
+          packageHeight: Number(packageHeight) || 0,
+          dimensionUnit: 'cm',
+          dangerousGoods,
+          requireDangerousGoods: true,
+          videoUrl,
+          attributes,
+          mappedAttributes,
+          enforceImageFormat: selectedStore.mode === 'live',
+        })
+      );
+    } else {
+      if (!listingTitle.trim()) validationErrors.push('Listing title cannot be empty.');
+      if ((Number(listingPrice) || 0) <= 0) validationErrors.push('Listing price must be greater than 0.');
+      if (!sellerSku.trim()) validationErrors.push('Seller SKU cannot be empty.');
+      if (!mappedCategoryId) validationErrors.push('Select a destination marketplace category.');
+      for (const attr of attributes) {
+        if (!attr.required || isDedicatedCoreAttr(attr.name)) continue;
+        const val = mappedAttributes[attr.name];
+        if (val === undefined || val === null || String(val).trim() === '') {
+          validationErrors.push(`Required attribute missing: ${attr.label}`);
+        }
       }
     }
   }
 
+  const isBusyLoading = loadingCategories || loadingAttributes || aiPicking || aiFilling;
+  const isPublishDisabled =
+    submitting || savingDraft || isBusyLoading || validationErrors.length > 0 || !userConfirmed;
+
   const handleSaveDraft = async () => {
-    if (!user || !selectedProduct || !selectedStore) return;
+    if (!user || !selectedProduct || !selectedStore || savingDraft || submitting) return;
+    setSavingDraft(true);
+    setFeedback(null);
     try {
-      await createListingDocument(user.uid, {
-        productId: selectedProduct.id,
-        storeId: selectedStore.id,
-        marketplaceType: selectedStore.marketplaceType,
-        storeName: selectedStore.displayName,
-        productName: selectedProduct.name,
-        productSku: selectedProduct.sku,
-        mappedCategoryId,
-        mappedCategoryName,
-        mappedAttributes,
-        listingTitle: listingTitle.trim(),
-        listingPrice: Number(listingPrice) || 0,
-        listingStock: Math.max(0, Math.floor(Number(listingStock) || 0)),
-        mode: selectedStore.mode,
-        isDemoMock: selectedStore.mode === 'demo',
-        status: 'draft',
-        retryCount: 0,
-        userConfirmed: false,
-      });
-      await logActivity(user.uid, {
+      const { updates, mergedProduct } = buildUpdatedProductPayload(selectedProduct);
+      await updateProductDocument(selectedProduct.id, updates);
+
+      const cleanMapped = buildPublishMappedAttributes(selectedStore);
+      const numericPrice = Math.max(0, Number(listingPrice) || 0);
+      const numericStock = Math.max(0, Math.floor(Number(listingStock) || 0));
+      const cleanTitle = listingTitle.trim() || mergedProduct.name;
+
+      if (activeEditingListing && activeEditingListing.status === 'draft') {
+        await updateListingDocument(activeEditingListing.id, {
+          mappedCategoryId,
+          mappedCategoryName,
+          mappedAttributes: cleanMapped,
+          listingTitle: cleanTitle,
+          listingPrice: numericPrice,
+          listingStock: numericStock,
+          userConfirmed: false,
+        });
+      } else {
+        const draftId = await createListingDocument(user.uid, {
+          productId: selectedProduct.id,
+          storeId: selectedStore.id,
+          marketplaceType: selectedStore.marketplaceType,
+          storeName: selectedStore.displayName,
+          productName: mergedProduct.name,
+          productSku: mergedProduct.sku,
+          mappedCategoryId,
+          mappedCategoryName,
+          mappedAttributes: cleanMapped,
+          listingTitle: cleanTitle,
+          listingPrice: numericPrice,
+          listingStock: numericStock,
+          mode: selectedStore.mode,
+          isDemoMock: selectedStore.mode === 'demo',
+          status: 'draft',
+          retryCount: 0,
+          userConfirmed: false,
+        });
+        setActiveEditingListingId(draftId);
+      }
+
+      await safeLogActivity(user.uid, {
         action: 'Saved Draft Listing',
         entityType: 'listing',
-        entityName: `${listingTitle.trim()} -> ${selectedStore.displayName}`,
+        entityName: `${cleanTitle} -> ${selectedStore.displayName}`,
         status: 'info',
-        details: 'Saved mapped listing draft prior to publishing.',
+        details: 'Saved product fields and mapped listing draft prior to publishing.',
       });
-      setFeedback({ tone: 'info', message: 'Listing saved as Draft.' });
+      setFeedback({ tone: 'info', message: 'Product fields and listing saved as Draft.' });
     } catch (err) {
-      setFeedback({ tone: 'error', message: err instanceof Error ? err.message : 'Failed to save draft.' });
+      setFeedback({
+        tone: 'error',
+        message: `Failed to save draft: ${formatErrorMessage(err)}`,
+      });
+    } finally {
+      setSavingDraft(false);
     }
   };
 
   const handleSubmitListing = async () => {
-    if (!user || !selectedProduct || !selectedStore || submitting) return;
-    if (validationErrors.length > 0 || !userConfirmed) return;
+    if (!user || !selectedProduct || !selectedStore || isPublishDisabled) return;
 
     setSubmitting(true);
     setFeedback(null);
 
-    let listingId: string | null = existingListing?.id || null;
-    try {
-      const numericPrice = Number(listingPrice) || 0;
-      const numericStock = Math.max(0, Math.floor(Number(listingStock) || 0));
+    const targetListing = existingListing || activeEditingListing;
+    let listingId: string | null = targetListing?.id || null;
 
-      if (existingListing) {
-        listingId = existingListing.id;
+    try {
+      const { updates, mergedProduct } = buildUpdatedProductPayload(selectedProduct);
+      await updateProductDocument(selectedProduct.id, updates);
+
+      const cleanMapped = buildPublishMappedAttributes(selectedStore);
+      const numericPrice = Math.max(0, Number(listingPrice) || 0);
+      const numericStock = Math.max(0, Math.floor(Number(listingStock) || 0));
+      const cleanTitle = listingTitle.trim() || mergedProduct.name;
+
+      if (targetListing) {
+        listingId = targetListing.id;
         // Two separate updates match the two field-scoped branches in firestore.rules.
-        await updateListingDocument(existingListing.id, {
+        await updateListingDocument(targetListing.id, {
           mappedCategoryId,
           mappedCategoryName,
-          mappedAttributes,
-          listingTitle: listingTitle.trim(),
+          mappedAttributes: cleanMapped,
+          listingTitle: cleanTitle,
           listingPrice: numericPrice,
           listingStock: numericStock,
           userConfirmed: true,
         });
-        await updateListingDocument(existingListing.id, {
+        await updateListingDocument(targetListing.id, {
           status: 'publishing',
           mode: selectedStore.mode,
           isDemoMock: selectedStore.mode === 'demo',
@@ -274,12 +1407,12 @@ export function ListingWorkflowView({
           storeId: selectedStore.id,
           marketplaceType: selectedStore.marketplaceType,
           storeName: selectedStore.displayName,
-          productName: selectedProduct.name,
-          productSku: selectedProduct.sku,
+          productName: mergedProduct.name,
+          productSku: mergedProduct.sku,
           mappedCategoryId,
           mappedCategoryName,
-          mappedAttributes,
-          listingTitle: listingTitle.trim(),
+          mappedAttributes: cleanMapped,
+          listingTitle: cleanTitle,
           listingPrice: numericPrice,
           listingStock: numericStock,
           mode: selectedStore.mode,
@@ -300,20 +1433,12 @@ export function ListingWorkflowView({
       }>(`/api/adapters/${selectedStore.marketplaceType}/publish`, {
         method: 'POST',
         body: {
-          store: {
-            storeId: selectedStore.id,
-            ownerId: user.uid,
-            displayName: selectedStore.displayName,
-            marketplaceType: selectedStore.marketplaceType,
-            apiBaseUrl: selectedStore.apiBaseUrl,
-            appKey: selectedStore.appKey,
-            mode: selectedStore.mode,
-          },
-          product: selectedProduct,
+          store: buildStoreRef(selectedStore, user.uid),
+          product: mergedProduct,
           mappedCategoryId,
           mappedCategoryName,
-          mappedAttributes,
-          listingTitle: listingTitle.trim(),
+          mappedAttributes: cleanMapped,
+          listingTitle: cleanTitle,
           listingPrice: numericPrice,
           listingStock: numericStock,
           userConfirmed: true,
@@ -321,17 +1446,18 @@ export function ListingWorkflowView({
         },
       });
 
+      const readableMessage = res.ok ? res.message : formatErrorMessage(res.message, 'Publish failed.');
       const resolvedExternalId = res.externalListingId || existingListing?.externalListingId || '';
       await updateListingDocument(listingId, {
         status: res.ok ? res.status : 'failed',
         isDemoMock: res.isDemoMock,
         externalListingId: resolvedExternalId,
         externalListingUrl: res.externalListingUrl || existingListing?.externalListingUrl || '',
-        errorMessage: res.ok ? '' : res.message,
+        errorMessage: res.ok ? '' : readableMessage,
         publishedAt: res.ok ? new Date().toISOString() : existingListing?.publishedAt || '',
       });
 
-      await logActivity(user.uid, {
+      await safeLogActivity(user.uid, {
         action: res.ok
           ? res.isDemoMock
             ? existingListing
@@ -342,23 +1468,28 @@ export function ListingWorkflowView({
               : 'Published Live Listing'
           : 'Listing Publish Failed',
         entityType: 'listing',
-        entityName: `${listingTitle.trim()} -> ${selectedStore.displayName}`,
+        entityName: `${cleanTitle} -> ${selectedStore.displayName}`,
         status: res.ok ? (res.isDemoMock ? 'demo' : 'success') : 'error',
-        details: res.message,
+        details: readableMessage,
       });
 
       setFeedback({
         tone: res.ok ? 'success' : 'error',
-        message: res.message,
+        message: readableMessage,
       });
-      setUserConfirmed(false);
+      if (res.ok) {
+        setUserConfirmed(false);
+        setActiveEditingListingId(null);
+      }
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : 'Listing submission failed.';
+      const errorMessage = formatErrorMessage(err, 'Listing submission failed.');
       if (listingId) {
         await updateListingDocument(listingId, {
           status: 'failed',
           errorMessage,
-          ...(existingListing?.externalListingId ? { externalListingId: existingListing.externalListingId } : {}),
+          ...(existingListing?.externalListingId
+            ? { externalListingId: existingListing.externalListingId }
+            : {}),
         }).catch(() => undefined);
       }
       setFeedback({
@@ -368,6 +1499,28 @@ export function ListingWorkflowView({
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleEditHistoryListing = (listing: MarketplaceListing) => {
+    const store = stores.find((s) => s.id === listing.storeId);
+    const product = products.find((p) => p.id === listing.productId);
+    if (!store || !product) {
+      setFeedback({
+        tone: 'error',
+        message: 'Cannot edit: the original store or product was deleted.',
+      });
+      return;
+    }
+    editingListingRef.current = listing;
+    autoMappedKeyRef.current = `${listing.productId}:${listing.storeId}`;
+    skipNextAttrFetchRef.current = '';
+    setActiveEditingListingId(listing.externalListingId ? null : listing.id);
+    setSelectedProductId(listing.productId);
+    setSelectedStoreId(listing.storeId);
+    setEditTrigger((n) => n + 1);
+    setAiNote('');
+    setConfirmDeleteId(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleRetryListing = async (listing: MarketplaceListing) => {
@@ -380,6 +1533,42 @@ export function ListingWorkflowView({
         message: 'Cannot retry: original store or product was deleted.',
       });
       return;
+    }
+
+    if (store.marketplaceType === 'daraz') {
+      const f = extractDarazProductFields(product);
+      const missing = validateDarazListingFields({
+        title: listing.listingTitle || f.title,
+        mappedCategoryId: listing.mappedCategoryId || '',
+        brand:
+          f.brand ||
+          (typeof listing.mappedAttributes?.brand === 'string' ? listing.mappedAttributes.brand : ''),
+        requireExplicitBrand: true,
+        price: Number(listing.listingPrice) || f.price,
+        specialPrice: f.specialPrice,
+        stock: Number(listing.listingStock),
+        sellerSku: f.sellerSku,
+        variantSkus: product.variants?.map((v) => v.sku),
+        description: f.description,
+        images: f.images,
+        packageWeight: f.packageWeight,
+        packageLength: f.packageLength,
+        packageWidth: f.packageWidth,
+        packageHeight: f.packageHeight,
+        dimensionUnit: 'cm',
+        dangerousGoods: f.dangerousGoods,
+        requireDangerousGoods: true,
+        videoUrl: f.videoUrl,
+        enforceImageFormat: store.mode === 'live',
+      });
+      if (missing.length > 0) {
+        handleEditHistoryListing(listing);
+        setFeedback({
+          tone: 'error',
+          message: `Cannot retry yet — ${missing.length} required field(s) missing: ${missing.slice(0, 3).join(' ')}`,
+        });
+        return;
+      }
     }
 
     setRetryingId(listing.id);
@@ -396,19 +1585,11 @@ export function ListingWorkflowView({
       }>(`/api/adapters/${store.marketplaceType}/publish`, {
         method: 'POST',
         body: {
-          store: {
-            storeId: store.id,
-            ownerId: user.uid,
-            displayName: store.displayName,
-            marketplaceType: store.marketplaceType,
-            apiBaseUrl: store.apiBaseUrl,
-            appKey: store.appKey,
-            mode: store.mode,
-          },
+          store: buildStoreRef(store, user.uid),
           product,
           mappedCategoryId: listing.mappedCategoryId,
           mappedCategoryName: listing.mappedCategoryName,
-          mappedAttributes: listing.mappedAttributes,
+          mappedAttributes: sanitizeScalarRecord(stripInternalAttributes(listing.mappedAttributes), 100, 1000),
           listingTitle: listing.listingTitle,
           listingPrice: listing.listingPrice,
           listingStock: listing.listingStock,
@@ -417,27 +1598,28 @@ export function ListingWorkflowView({
         },
       });
 
+      const readableMessage = res.ok ? res.message : formatErrorMessage(res.message, 'Retry failed.');
       await updateListingDocument(listing.id, {
         status: res.ok ? res.status : 'failed',
         isDemoMock: res.isDemoMock,
         externalListingId: res.externalListingId || listing.externalListingId || '',
         externalListingUrl: res.externalListingUrl || listing.externalListingUrl || '',
-        errorMessage: res.ok ? '' : res.message,
+        errorMessage: res.ok ? '' : readableMessage,
         retryCount: nextRetryCount,
         publishedAt: res.ok ? new Date().toISOString() : listing.publishedAt || '',
       });
 
-      await logActivity(user.uid, {
+      await safeLogActivity(user.uid, {
         action: 'Retried Listing Submission',
         entityType: 'listing',
         entityName: listing.listingTitle,
         status: res.ok ? (res.isDemoMock ? 'demo' : 'success') : 'error',
-        details: res.message,
+        details: readableMessage,
       });
 
-      setFeedback({ tone: res.ok ? 'success' : 'error', message: res.message });
+      setFeedback({ tone: res.ok ? 'success' : 'error', message: readableMessage });
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : 'Retry failed.';
+      const errorMessage = formatErrorMessage(err, 'Retry failed.');
       await updateListingDocument(listing.id, {
         status: 'failed',
         errorMessage,
@@ -466,35 +1648,116 @@ export function ListingWorkflowView({
       }>(`/api/adapters/${store.marketplaceType}/status`, {
         method: 'POST',
         body: {
-          store: {
-            storeId: store.id,
-            ownerId: user.uid,
-            displayName: store.displayName,
-            marketplaceType: store.marketplaceType,
-            apiBaseUrl: store.apiBaseUrl,
-            appKey: store.appKey,
-            mode: store.mode,
-          },
+          store: buildStoreRef(store, user.uid),
           externalListingId: listing.externalListingId,
         },
       });
       setFeedback({
         tone: res.ok ? 'info' : 'error',
-        message: `${listing.listingTitle} (${listing.externalListingId}): ${res.marketplaceStatus} — ${res.message}`,
+        message: `${listing.listingTitle} (${listing.externalListingId}): ${res.marketplaceStatus} — ${formatErrorMessage(res.message)}`,
       });
     } catch (err) {
       setFeedback({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Failed to fetch listing status.',
+        message: formatErrorMessage(err, 'Failed to fetch listing status.'),
       });
     } finally {
       setCheckingStatusId(null);
     }
   };
 
+  const handleDeleteListing = async (listing: MarketplaceListing) => {
+    if (!user || deletingId) return;
+    setDeletingId(listing.id);
+    setFeedback(null);
+    try {
+      await deleteListingDocument(listing.id);
+      if (activeEditingListingId === listing.id) {
+        setActiveEditingListingId(null);
+      }
+      await safeLogActivity(user.uid, {
+        action: 'Deleted Listing Record',
+        entityType: 'listing',
+        entityName: `${listing.listingTitle} -> ${listing.storeName}`,
+        status: 'info',
+        details: 'Permanently deleted listing record from workspace database.',
+      });
+      setFeedback({ tone: 'info', message: `Deleted listing "${listing.listingTitle}" from database.` });
+      setConfirmDeleteId(null);
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        message: `Failed to delete listing: ${formatErrorMessage(err)}`,
+      });
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const handleClearAllListings = async () => {
+    if (!user || clearingListings) return;
+    setClearingListings(true);
+    setFeedback(null);
+    try {
+      const deleted = await clearOwnedCollection('listings', user.uid);
+      setActiveEditingListingId(null);
+      setConfirmClearListings(false);
+      await safeLogActivity(user.uid, {
+        action: 'Cleared Publishing History',
+        entityType: 'listing',
+        entityName: `${deleted} listing record(s)`,
+        status: 'info',
+        details: 'Permanently deleted all listing records from workspace database.',
+      });
+      setFeedback({
+        tone: 'info',
+        message: `Permanently cleared ${deleted} listing record(s) from the database.`,
+      });
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        message: `Failed to clear listings: ${formatErrorMessage(err)}`,
+      });
+    } finally {
+      setClearingListings(false);
+    }
+  };
+
   const filteredListings = listings.filter((l) =>
     statusFilter === 'all' ? true : l.status === statusFilter
   );
+
+  const visibleAttributes = attributes.filter((attr) => !isDedicatedCoreAttr(attr.name));
+  const altTextMap = new Map<string, string>(
+    (selectedProduct?.aiMetadata?.imageAltTexts || []).map((entry) => [entry.imageRef, entry.altText])
+  );
+  const computedVolume = computePackageVolumeLabel(
+    Number(packageLength) || 0,
+    Number(packageWidth) || 0,
+    Number(packageHeight) || 0
+  );
+  const activeDangerFlags = new Set(parseDangerousGoodsFlags(dangerousGoods));
+  const isDangerNone = activeDangerFlags.size === 0;
+  const parsedPreviewPrice = Number(listingPrice) || 0;
+  const parsedPreviewSpecial = specialPrice.trim() !== '' ? Number(specialPrice) : 0;
+  const hasValidSpecial =
+    Number.isFinite(parsedPreviewSpecial) &&
+    parsedPreviewSpecial > 0 &&
+    parsedPreviewSpecial < parsedPreviewPrice;
+
+  const feedbackBanner = feedback ? (
+    <div
+      className={`p-3.5 rounded-lg border text-xs break-words ${
+        feedback.tone === 'error'
+          ? 'bg-red-50 border-red-200 text-red-800'
+          : feedback.tone === 'success'
+            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            : 'bg-blue-50 border-blue-200 text-blue-800'
+      }`}
+    >
+      {feedback.message}
+    </div>
+  ) : null;
 
   return (
     <div className="space-y-8">
@@ -503,31 +1766,42 @@ export function ListingWorkflowView({
           Listing Workflow
         </h1>
         <p className="mt-1 text-sm text-slate-600">
-          Map universal products to marketplace-specific categories and attributes, validate required
-          fields, preview output, and confirm before publishing.
+          Search marketplace categories, let AI pick the best category and fill required fields and
+          attributes, review all shipping details, and confirm before publishing.
         </p>
       </div>
 
-      {feedback && (
-        <div
-          className={`p-3.5 rounded-lg border text-xs ${
-            feedback.tone === 'error'
-              ? 'bg-red-50 border-red-200 text-red-800'
-              : feedback.tone === 'success'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                : 'bg-blue-50 border-blue-200 text-blue-800'
-          }`}
-        >
-          {feedback.message}
-        </div>
-      )}
+      {feedbackBanner}
 
       {/* Mapping & Preview Builder */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-          <h2 className="font-display text-base font-semibold text-slate-900">
-            Configure Target Store & Field Mapping
-          </h2>
+        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h2 className="font-display text-base font-semibold text-slate-900">
+              Configure Target Store & Field Mapping
+            </h2>
+            {selectedProduct && selectedStore && (
+              <button
+                type="button"
+                onClick={() => void handleAiPickCategoryAndFill()}
+                disabled={aiPicking || aiFilling || loadingCategories || loadingAttributes}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-lg cursor-pointer self-start sm:self-auto"
+              >
+                {aiPicking || aiFilling ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {aiPicking
+                    ? 'AI Picking Category...'
+                    : aiFilling
+                      ? 'AI Filling Fields...'
+                      : 'AI Search Category & Fill All Fields'}
+                </span>
+              </button>
+            )}
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
@@ -536,7 +1810,13 @@ export function ListingWorkflowView({
               </label>
               <select
                 value={selectedProductId}
-                onChange={(e) => setSelectedProductId(e.target.value)}
+                onChange={(e) => {
+                  setSelectedProductId(e.target.value);
+                  setActiveEditingListingId(null);
+                  setUserConfirmed(false);
+                  setFeedback(null);
+                  setAiNote('');
+                }}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
               >
                 <option value="">Select a product...</option>
@@ -554,7 +1834,13 @@ export function ListingWorkflowView({
               </label>
               <select
                 value={selectedStoreId}
-                onChange={(e) => setSelectedStoreId(e.target.value)}
+                onChange={(e) => {
+                  setSelectedStoreId(e.target.value);
+                  setActiveEditingListingId(null);
+                  setUserConfirmed(false);
+                  setFeedback(null);
+                  setAiNote('');
+                }}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
               >
                 <option value="">Select a connected store...</option>
@@ -567,15 +1853,63 @@ export function ListingWorkflowView({
             </div>
           </div>
 
+          {aiNote && (
+            <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-lg flex items-start gap-2 text-xs text-indigo-900">
+              <Sparkles className="w-3.5 h-3.5 mt-0.5 shrink-0 text-indigo-600" />
+              <span>{aiNote}</span>
+            </div>
+          )}
+
           {selectedStore && (
             <>
-              <div>
-                <div className="flex items-center justify-between mb-1">
+              {/* 3. Destination Category Search + Dropdown */}
+              <div className="space-y-2 pt-2 border-t border-slate-100">
+                <div className="flex items-center justify-between gap-2">
                   <label className="text-xs font-medium text-slate-700">
-                    3. Destination Category ({marketplaceLabel(selectedStore.marketplaceType)})
+                    3. Destination Category ({marketplaceLabel(selectedStore.marketplaceType)}){' '}
+                    <span className="text-red-600">*</span>
                   </label>
-                  {loadingSchema && <span className="text-xs text-slate-400">Loading categories...</span>}
+                  <span className="text-xs text-slate-400">
+                    {loadingCategories
+                      ? 'Searching categories...'
+                      : aiPicking
+                        ? 'AI choosing best match...'
+                        : `${categories.length} option(s)`}
+                  </span>
                 </div>
+
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={categoryQuery}
+                      onChange={(e) => setCategoryQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSearchCategories();
+                        }
+                      }}
+                      placeholder="Search category by product title or keyword..."
+                      className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleSearchCategories()}
+                    disabled={loadingCategories || aiPicking}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                  >
+                    {loadingCategories ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Search className="w-3.5 h-3.5" />
+                    )}
+                    <span>Search</span>
+                  </button>
+                </div>
+
                 <select
                   value={mappedCategoryId}
                   onChange={(e) => {
@@ -585,6 +1919,7 @@ export function ListingWorkflowView({
                   }}
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                 >
+                  <option value="">Select a category...</option>
                   {categories.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.path}
@@ -593,102 +1928,522 @@ export function ListingWorkflowView({
                 </select>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Marketplace Listing Title
-                  </label>
-                  <input
-                    type="text"
-                    value={listingTitle}
-                    onChange={(e) => setListingTitle(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-                  />
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Price</label>
-                    <input
-                      type="number"
-                      min="0"
-                      value={listingPrice}
-                      onChange={(e) => setListingPrice(e.target.value)}
-                      className="w-full px-2.5 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-                    />
+              {/* 4. Listing Details, Pricing & Shipping */}
+              {selectedProduct && (
+                <div className="space-y-4 pt-2 border-t border-slate-100">
+                  <div className="text-xs font-medium text-slate-700">
+                    4. Listing Details, Pricing & Shipping
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Stock</label>
-                    <input
-                      type="number"
-                      min="0"
-                      value={listingStock}
-                      onChange={(e) => setListingStock(e.target.value)}
-                      className="w-full px-2.5 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                </div>
-              </div>
 
-              {/* Marketplace Attributes */}
-              <div>
-                <div className="text-xs font-medium text-slate-700 mb-2">
-                  4. Marketplace-Specific Attributes
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {attributes.map((attr) => (
-                    <div key={attr.name}>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        {attr.label} {attr.required && <span className="text-red-600">*</span>}
-                      </label>
-                      {attr.inputType === 'select' && attr.options ? (
-                        <select
-                          value={String(mappedAttributes[attr.name] ?? '')}
-                          onChange={(e) =>
-                            setMappedAttributes((prev) => ({ ...prev, [attr.name]: e.target.value }))
-                          }
-                          className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                  {/* Product Images & Buyer Promotion Image */}
+                  <div className="space-y-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-medium text-slate-700">
+                        Product Images ({selectedProduct.images.length}) <span className="text-red-600">*</span>
+                      </span>
+                      {buyerPromotionImage && (
+                        <button
+                          type="button"
+                          onClick={() => setBuyerPromotionImage('')}
+                          className="text-[11px] text-slate-500 hover:text-slate-800 cursor-pointer"
                         >
-                          <option value="">Select...</option>
-                          {attr.options.map((opt) => (
-                            <option key={opt} value={opt}>
-                              {opt}
-                            </option>
-                          ))}
-                        </select>
-                      ) : attr.inputType === 'boolean' ? (
-                        <select
-                          value={String(mappedAttributes[attr.name] ?? 'true')}
-                          onChange={(e) =>
-                            setMappedAttributes((prev) => ({
-                              ...prev,
-                              [attr.name]: e.target.value === 'true',
-                            }))
-                          }
-                          className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
-                        >
-                          <option value="true">Yes</option>
-                          <option value="false">No</option>
-                        </select>
-                      ) : (
-                        <input
-                          type={attr.inputType === 'number' ? 'number' : 'text'}
-                          value={String(mappedAttributes[attr.name] ?? '')}
-                          onChange={(e) =>
-                            setMappedAttributes((prev) => ({ ...prev, [attr.name]: e.target.value }))
-                          }
-                          className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
-                        />
+                          Clear promo image
+                        </button>
                       )}
                     </div>
-                  ))}
+                    {selectedProduct.images.length === 0 ? (
+                      <p className="text-xs text-red-700">
+                        No images attached. Add at least 1 JPEG/PNG image in AI Generator or Products.
+                      </p>
+                    ) : (
+                      <div className="flex items-start gap-2.5 overflow-x-auto pb-1">
+                        {selectedProduct.images.map((img, idx) => {
+                          const isPromo = buyerPromotionImage === img;
+                          const alt = altTextMap.get(img) || `${selectedProduct.name} image ${idx + 1}`;
+                          const unsupportedLive =
+                            selectedStore.mode === 'live' &&
+                            selectedStore.marketplaceType === 'daraz' &&
+                            !isDarazSupportedImageRef(img);
+                          return (
+                            <button
+                              key={`${img}-${idx}`}
+                              type="button"
+                              onClick={() => setBuyerPromotionImage(img)}
+                              title={`Click to set as Buyer Promotion Image · Alt: ${alt}`}
+                              className={`group flex flex-col items-center gap-1 shrink-0 w-16 cursor-pointer`}
+                            >
+                              <div
+                                className={`relative w-14 h-14 rounded-md overflow-hidden border bg-white ${
+                                  isPromo
+                                    ? 'border-blue-600 ring-2 ring-blue-500/40'
+                                    : unsupportedLive
+                                      ? 'border-red-400'
+                                      : 'border-slate-200 group-hover:border-slate-400'
+                                }`}
+                              >
+                                <SecureMediaImage
+                                  src={img}
+                                  alt={alt}
+                                  className="w-full h-full object-cover"
+                                />
+                                {isPromo && (
+                                  <span className="absolute bottom-0 inset-x-0 bg-blue-600/90 text-white text-[9px] font-medium text-center py-0.5">
+                                    Promo
+                                  </span>
+                                )}
+                              </div>
+                              <span
+                                className={`text-[10px] w-full truncate text-center ${
+                                  unsupportedLive ? 'text-red-600 font-medium' : 'text-slate-500'
+                                }`}
+                              >
+                                {unsupportedLive ? 'Unsupported' : alt}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {buyerPromotionImage && !selectedProduct.images.includes(buyerPromotionImage) && (
+                          <div className="flex flex-col items-center gap-1 shrink-0 w-16">
+                            <div className="relative w-14 h-14 rounded-md overflow-hidden border border-blue-600 ring-2 ring-blue-500/40 bg-white">
+                              <SecureMediaImage
+                                src={buyerPromotionImage}
+                                alt="Buyer promotion image"
+                                className="w-full h-full object-cover"
+                              />
+                              <span className="absolute bottom-0 inset-x-0 bg-blue-600/90 text-white text-[9px] font-medium text-center py-0.5">
+                                Promo
+                              </span>
+                            </div>
+                            <span className="text-[10px] text-slate-500 truncate w-full text-center">
+                              Dedicated
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <p className="text-[11px] text-slate-500">
+                      Click any thumbnail to pick it as the Buyer Promotion Image.
+                    </p>
+                  </div>
+
+                  {/* Product Name & Urdu Product Name */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Product Name <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={listingTitle}
+                        onChange={(e) => setListingTitle(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                        placeholder="Enter marketplace listing title"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Urdu Product Name
+                      </label>
+                      <input
+                        type="text"
+                        dir="rtl"
+                        value={urduName}
+                        onChange={(e) => handleUrduNameChange(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg text-right"
+                        placeholder="پروڈکٹ کا اردو نام"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Brand & Seller SKU */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-xs font-medium text-slate-700">
+                          Brand <span className="text-red-600">*</span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => handleBrandChange('No Brand')}
+                          className="text-[11px] font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+                        >
+                          Use "No Brand"
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        value={brand}
+                        onChange={(e) => handleBrandChange(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                        placeholder='e.g. Samsung or "No Brand"'
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Seller SKU <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={sellerSku}
+                        onChange={(e) => setSellerSku(e.target.value)}
+                        className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                        placeholder="e.g. SKU-1001"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Price, Special Price, Stock */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Price ({selectedProduct.currency || 'PKR'}) <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={listingPrice}
+                        onChange={(e) => setListingPrice(e.target.value)}
+                        className="w-full px-2.5 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Special Price (Optional)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={specialPrice}
+                        onChange={(e) => setSpecialPrice(e.target.value)}
+                        placeholder="Lower than price"
+                        className="w-full px-2.5 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Stock <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={listingStock}
+                        onChange={(e) => setListingStock(e.target.value)}
+                        className="w-full px-2.5 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Package Weight & Dimensions */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Package Weight (kg) <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={packageWeight}
+                        onChange={(e) => setPackageWeight(e.target.value)}
+                        placeholder="e.g. 0.5"
+                        className="w-full px-2.5 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Length (cm) <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.1"
+                        value={packageLength}
+                        onChange={(e) => setPackageLength(e.target.value)}
+                        placeholder="cm"
+                        className="w-full px-2.5 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Width (cm) <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.1"
+                        value={packageWidth}
+                        onChange={(e) => setPackageWidth(e.target.value)}
+                        placeholder="cm"
+                        className="w-full px-2.5 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Height (cm) <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.1"
+                        value={packageHeight}
+                        onChange={(e) => setPackageHeight(e.target.value)}
+                        placeholder="cm"
+                        className="w-full px-2.5 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Product Volume & Video URL */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-xs font-medium text-slate-700">
+                          Product Volume (Optional)
+                        </label>
+                        {computedVolume && (
+                          <button
+                            type="button"
+                            onClick={() => setProductVolume(computedVolume)}
+                            className="text-[11px] text-blue-600 hover:text-blue-700 cursor-pointer"
+                          >
+                            Use {computedVolume}
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="text"
+                        value={productVolume}
+                        onChange={(e) => setProductVolume(e.target.value)}
+                        placeholder="e.g. 250 ml or 1200 cm³"
+                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Upload Video URL (Optional)
+                      </label>
+                      <input
+                        type="url"
+                        value={videoUrl}
+                        onChange={(e) => handleVideoUrlChange(e.target.value)}
+                        placeholder="https://..."
+                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Dangerous Goods */}
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Dangerous Goods <span className="text-red-600">*</span>
+                    </label>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleDangerousGoods('None')}
+                        className={`px-2.5 py-1.5 text-xs font-medium rounded-md border cursor-pointer ${
+                          isDangerNone
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        None
+                      </button>
+                      {DANGEROUS_GOODS_FLAGS.map((flag) => {
+                        const active = activeDangerFlags.has(flag);
+                        return (
+                          <button
+                            key={flag}
+                            type="button"
+                            onClick={() => handleToggleDangerousGoods(flag)}
+                            className={`px-2.5 py-1.5 text-xs font-medium rounded-md border cursor-pointer ${
+                              active
+                                ? 'bg-amber-600 text-white border-amber-600'
+                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            {DANGEROUS_GOODS_LABELS[flag]}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Highlights & Product Description */}
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Highlights (one bullet per line)
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={highlightsText}
+                        onChange={(e) => setHighlightsText(e.target.value)}
+                        placeholder="Key product highlight&#10;Material or capacity detail&#10;What is included in the box"
+                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Product Description <span className="text-red-600">*</span>
+                      </label>
+                      <textarea
+                        rows={4}
+                        value={description}
+                        onChange={(e) => setDescription(e.target.value)}
+                        placeholder="Detailed product description..."
+                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                  </div>
                 </div>
+              )}
+
+              {/* 5. Marketplace-Specific Attributes */}
+              <div className="space-y-3 pt-2 border-t border-slate-100">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-medium text-slate-700">
+                    5. Marketplace-Specific Attributes
+                    {loadingAttributes && (
+                      <span className="ml-2 font-normal text-slate-400">Loading attributes...</span>
+                    )}
+                  </div>
+                  {selectedProduct && mappedCategoryId && (
+                    <button
+                      type="button"
+                      onClick={() => void handleAiFillCurrentCategory()}
+                      disabled={aiFilling || aiPicking || loadingAttributes}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-md hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
+                    >
+                      {aiFilling ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3 h-3" />
+                      )}
+                      <span>{aiFilling ? 'Filling...' : 'AI Fill Attributes'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {!mappedCategoryId ? (
+                  <p className="text-xs text-slate-500 py-4 text-center border border-dashed border-slate-200 rounded-lg">
+                    Select a destination category above to load its marketplace attributes.
+                  </p>
+                ) : loadingAttributes ? (
+                  <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-500">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Fetching required attributes for {mappedCategoryName}...</span>
+                  </div>
+                ) : visibleAttributes.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-3">
+                    No extra category-specific attributes beyond the core fields above.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {visibleAttributes.map((attr) => {
+                      const syncLabel = getSyncedFieldLabel(attr.name);
+                      return (
+                        <div key={attr.name}>
+                          <div className="flex items-center justify-between gap-1 mb-1">
+                            <label className="text-xs font-medium text-slate-700 truncate">
+                              {attr.label} {attr.required && <span className="text-red-600">*</span>}
+                            </label>
+                            {syncLabel && (
+                              <span className="text-[10px] text-blue-600 shrink-0">{syncLabel}</span>
+                            )}
+                          </div>
+                          {attr.inputType === 'select' && attr.options && attr.options.length > 0 ? (
+                            <select
+                              value={String(mappedAttributes[attr.name] ?? '')}
+                              onChange={(e) =>
+                                setMappedAttributes((prev) => ({ ...prev, [attr.name]: e.target.value }))
+                              }
+                              className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                            >
+                              <option value="">Select...</option>
+                              {mappedAttributes[attr.name] &&
+                                !attr.options.includes(String(mappedAttributes[attr.name])) && (
+                                  <option value={String(mappedAttributes[attr.name])}>
+                                    {String(mappedAttributes[attr.name])}
+                                  </option>
+                                )}
+                              {attr.options.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          ) : attr.inputType === 'boolean' ? (
+                            <select
+                              value={
+                                mappedAttributes[attr.name] === undefined ||
+                                mappedAttributes[attr.name] === ''
+                                  ? ''
+                                  : String(mappedAttributes[attr.name])
+                              }
+                              onChange={(e) =>
+                                setMappedAttributes((prev) => ({
+                                  ...prev,
+                                  [attr.name]: e.target.value === '' ? '' : e.target.value === 'true',
+                                }))
+                              }
+                              className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                            >
+                              <option value="">Select...</option>
+                              <option value="true">Yes</option>
+                              <option value="false">No</option>
+                            </select>
+                          ) : (
+                            <input
+                              type={attr.inputType === 'number' ? 'number' : 'text'}
+                              dir={attr.name.toLowerCase() === 'name_ur' ? 'rtl' : undefined}
+                              value={String(mappedAttributes[attr.name] ?? '')}
+                              onChange={(e) =>
+                                setMappedAttributes((prev) => ({ ...prev, [attr.name]: e.target.value }))
+                              }
+                              className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Web Research Sources */}
+                {webSources.length > 0 && (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                      <Globe className="w-3.5 h-3.5 text-blue-600" />
+                      <span>Web Research Sources ({webSources.length})</span>
+                    </div>
+                    <ul className="space-y-1 text-xs">
+                      {webSources.map((src) => (
+                        <li key={src.url} className="truncate">
+                          <a
+                            href={src.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-blue-600 hover:underline max-w-full"
+                          >
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                            <span className="truncate">{src.title || src.url}</span>
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </div>
             </>
           )}
         </div>
 
         {/* Right: Preview, Validation & User Confirmation Gate */}
-        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-5 lg:sticky lg:top-6">
           <div className="flex items-center justify-between gap-2">
             <h2 className="font-display text-base font-semibold text-slate-900 flex items-center gap-2">
               <Eye className="w-4 h-4 text-slate-500" />
@@ -709,24 +2464,95 @@ export function ListingWorkflowView({
             </p>
           ) : (
             <>
-              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5 text-xs">
-                <div className="font-semibold text-sm text-slate-900">{listingTitle || selectedProduct.name}</div>
-                <div className="text-slate-600">
-                  Store: <span className="font-medium text-slate-900">{selectedStore.displayName}</span> (
-                  {marketplaceLabel(selectedStore.marketplaceType)})
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3 text-xs">
+                <div className="flex items-start gap-3">
+                  <div className="w-16 h-16 rounded-lg overflow-hidden border border-slate-200 bg-white shrink-0">
+                    <SecureMediaImage
+                      src={buyerPromotionImage || selectedProduct.images[0] || ''}
+                      alt={
+                        altTextMap.get(buyerPromotionImage || selectedProduct.images[0] || '') ||
+                        listingTitle ||
+                        selectedProduct.name
+                      }
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="font-semibold text-sm text-slate-900 break-words">
+                      {listingTitle || selectedProduct.name}
+                    </div>
+                    {urduName.trim() && (
+                      <div dir="rtl" className="text-xs text-slate-700 text-right break-words">
+                        {urduName.trim()}
+                      </div>
+                    )}
+                  </div>
                 </div>
-                <div className="text-slate-600">
-                  Category: <span className="font-medium text-slate-900">{mappedCategoryName || 'Unmapped'}</span>
+
+                <div className="space-y-1 text-slate-600">
+                  <div>
+                    Store:{' '}
+                    <span className="font-medium text-slate-900">{selectedStore.displayName}</span> (
+                    {marketplaceLabel(selectedStore.marketplaceType)})
+                  </div>
+                  <div>
+                    Category:{' '}
+                    <span className="font-medium text-slate-900">
+                      {mappedCategoryName || 'Unmapped'}
+                    </span>
+                  </div>
+                  <div>
+                    Brand: <span className="font-medium text-slate-900">{brand.trim() || 'Missing'}</span>
+                  </div>
                 </div>
-                <div className="flex items-center gap-4 font-mono tabular-nums text-slate-800">
-                  <span>SKU: {selectedProduct.sku}</span>
+
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums text-slate-800">
+                  <span>SKU: {sellerSku.trim() || 'Missing'}</span>
                   <span>
-                    Price: {selectedProduct.currency} {Number(listingPrice).toLocaleString()}
+                    Price:{' '}
+                    {hasValidSpecial ? (
+                      <>
+                        <span className="line-through text-slate-400 mr-1">
+                          {selectedProduct.currency || 'PKR'} {parsedPreviewPrice.toLocaleString()}
+                        </span>
+                        <span className="font-semibold text-emerald-700">
+                          {selectedProduct.currency || 'PKR'} {parsedPreviewSpecial.toLocaleString()}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        {selectedProduct.currency || 'PKR'} {parsedPreviewPrice.toLocaleString()}
+                      </>
+                    )}
                   </span>
-                  <span>Stock: {listingStock}</span>
+                  <span>Stock: {listingStock || '0'}</span>
                 </div>
-                <div className="pt-2 border-t border-slate-200 text-slate-600 line-clamp-3">
-                  {selectedProduct.description || 'No description provided.'}
+
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-600">
+                  <span>
+                    Weight:{' '}
+                    <span className="font-mono text-slate-900">
+                      {Number(packageWeight) > 0 ? `${packageWeight} kg` : 'Missing'}
+                    </span>
+                  </span>
+                  <span>
+                    Size:{' '}
+                    <span className="font-mono text-slate-900">
+                      {Number(packageLength) > 0 && Number(packageWidth) > 0 && Number(packageHeight) > 0
+                        ? `${packageLength} × ${packageWidth} × ${packageHeight} cm`
+                        : 'Missing'}
+                    </span>
+                  </span>
+                  <span>
+                    Hazmat:{' '}
+                    <span className="font-medium text-slate-900">
+                      {formatDangerousGoodsDisplay(dangerousGoods)}
+                    </span>
+                  </span>
+                </div>
+
+                <div className="pt-2 border-t border-slate-200 text-slate-600 line-clamp-3 break-words">
+                  {description.trim() || 'No description provided.'}
                 </div>
               </div>
 
@@ -739,13 +2565,27 @@ export function ListingWorkflowView({
               )}
 
               {/* Validation Report */}
-              {validationErrors.length > 0 ? (
-                <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg space-y-1">
+              {isBusyLoading ? (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center gap-2 text-xs text-slate-700">
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0 text-indigo-600" />
+                  <span>
+                    {aiPicking
+                      ? 'AI is selecting the best category from the marketplace dropdown...'
+                      : aiFilling
+                        ? 'AI is filling required attributes and missing fields...'
+                        : 'Loading marketplace categories and attributes...'}
+                  </span>
+                </div>
+              ) : validationErrors.length > 0 ? (
+                <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg space-y-1.5">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-red-800">
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    <span>Validation Checks Failed ({validationErrors.length})</span>
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Publish Blocked — {validationErrors.length} Required Field
+                      {validationErrors.length === 1 ? '' : 's'} Missing
+                    </span>
                   </div>
-                  <ul className="list-disc pl-5 text-xs text-red-700 space-y-0.5">
+                  <ul className="list-disc pl-5 text-xs text-red-700 space-y-0.5 max-h-52 overflow-y-auto">
                     {validationErrors.map((err) => (
                       <li key={err}>{err}</li>
                     ))}
@@ -766,8 +2606,29 @@ export function ListingWorkflowView({
                 </div>
               )}
 
+              {!existingListing && activeEditingListing && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 flex items-center justify-between gap-2">
+                  <span>
+                    Editing saved <strong>{activeEditingListing.status}</strong> listing.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveEditingListingId(null)}
+                    className="text-blue-600 hover:underline cursor-pointer shrink-0"
+                  >
+                    Create new instead
+                  </button>
+                </div>
+              )}
+
               {/* Explicit Confirmation Gate */}
-              <label className="flex items-start gap-2.5 p-3 border border-slate-200 rounded-lg cursor-pointer">
+              <label
+                className={`flex items-start gap-2.5 p-3 border rounded-lg cursor-pointer ${
+                  validationErrors.length === 0 && !isBusyLoading && !userConfirmed
+                    ? 'border-amber-300 bg-amber-50/70'
+                    : 'border-slate-200'
+                }`}
+              >
                 <input
                   type="checkbox"
                   checked={userConfirmed}
@@ -775,27 +2636,41 @@ export function ListingWorkflowView({
                   className="mt-0.5 rounded border-slate-300"
                 />
                 <span className="text-xs text-slate-700 leading-relaxed">
-                  I have reviewed the mapped category, required attributes, price, and inventory and
-                  confirm {existingListing ? 'updating the existing listing on' : 'submission to'}{' '}
+                  I have reviewed the mapped category, required attributes, price, inventory, weight,
+                  and dimensions and confirm{' '}
+                  {existingListing ? 'updating the existing listing on' : 'submission to'}{' '}
                   <strong>{selectedStore.displayName}</strong>.
                 </span>
               </label>
+
+              {feedbackBanner}
+
+              {validationErrors.length === 0 && !isBusyLoading && !userConfirmed && (
+                <p className="text-xs text-amber-800 text-right">
+                  Tick the confirmation box above to enable Publish.
+                </p>
+              )}
 
               <div className="flex items-center justify-end gap-2.5">
                 <button
                   type="button"
                   onClick={() => void handleSaveDraft()}
-                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                  disabled={savingDraft || submitting}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                 >
-                  Save Draft
+                  {savingDraft ? 'Saving...' : 'Save Draft'}
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleSubmitListing()}
-                  disabled={submitting || validationErrors.length > 0 || !userConfirmed}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg cursor-pointer"
+                  disabled={isPublishDisabled}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg cursor-pointer"
                 >
-                  {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                  {submitting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
                   <span>
                     {submitting
                       ? 'Submitting...'
@@ -822,27 +2697,61 @@ export function ListingWorkflowView({
               Publishing History & Retry Queue
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Track live published listings, clearly labeled Demo Mode simulations, and safely retry
-              failures.
+              Track live published listings, clearly labeled Demo Mode simulations, edit failed
+              entries, or delete records from the database.
             </p>
           </div>
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
-            {(['all', 'draft', 'published', 'demo_published', 'failed'] as const).map((f) => (
-              <button
-                key={f}
-                type="button"
-                onClick={() => setStatusFilter(f)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
-                  statusFilter === f ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-                }`}
-              >
-                {f === 'all'
-                  ? 'All'
-                  : f === 'demo_published'
-                    ? 'Demo Simulation'
-                    : f.charAt(0).toUpperCase() + f.slice(1)}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+            {listings.length > 0 && (
+              confirmClearListings ? (
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-red-50 border border-red-200 rounded-lg text-xs">
+                  <span className="text-red-800 font-medium">Delete all {listings.length}?</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleClearAllListings()}
+                    disabled={clearingListings}
+                    className="px-2 py-0.5 font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded cursor-pointer"
+                  >
+                    {clearingListings ? 'Clearing...' : 'Confirm'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearListings(false)}
+                    disabled={clearingListings}
+                    className="px-2 py-0.5 text-slate-600 hover:text-slate-900 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearListings(true)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Clear All</span>
+                </button>
+              )
+            )}
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              {(['all', 'draft', 'published', 'demo_published', 'failed'] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setStatusFilter(f)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
+                    statusFilter === f ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  {f === 'all'
+                    ? 'All'
+                    : f === 'demo_published'
+                      ? 'Demo Simulation'
+                      : f.charAt(0).toUpperCase() + f.slice(1)}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
@@ -865,8 +2774,8 @@ export function ListingWorkflowView({
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
                 {filteredListings.map((l) => (
-                  <tr key={l.id} className="hover:bg-slate-50/70">
-                    <td className="py-3 pr-4 max-w-[240px]">
+                  <tr key={l.id} className="hover:bg-slate-50/70 align-top">
+                    <td className="py-3 pr-4 max-w-[220px]">
                       <div className="font-medium text-slate-900 truncate">{l.listingTitle}</div>
                       <div className="text-slate-500 font-mono mt-0.5">{l.productSku}</div>
                     </td>
@@ -898,9 +2807,14 @@ export function ListingWorkflowView({
                         }
                       />
                     </td>
-                    <td className="py-3 pr-4 max-w-[260px]">
+                    <td className="py-3 pr-4 max-w-[300px]">
                       {l.errorMessage ? (
-                        <span className="text-red-700 line-clamp-2">{l.errorMessage}</span>
+                        <span
+                          title={l.errorMessage}
+                          className="text-red-700 break-words whitespace-normal block"
+                        >
+                          {formatErrorMessage(l.errorMessage)}
+                        </span>
                       ) : l.externalListingId ? (
                         <span className="font-mono text-slate-600">{l.externalListingId}</span>
                       ) : (
@@ -914,21 +2828,62 @@ export function ListingWorkflowView({
                             type="button"
                             onClick={() => void handleCheckStatus(l)}
                             disabled={checkingStatusId === l.id}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
                           >
-                            <RefreshCw className={`w-3 h-3 ${checkingStatusId === l.id ? 'animate-spin' : ''}`} />
+                            <RefreshCw
+                              className={`w-3 h-3 ${checkingStatusId === l.id ? 'animate-spin' : ''}`}
+                            />
                             <span>Status</span>
                           </button>
                         )}
                         {(l.status === 'failed' || l.status === 'draft') && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleEditHistoryListing(l)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              <span>Edit</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleRetryListing(l)}
+                              disabled={retryingId === l.id}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-blue-600 border border-blue-200 bg-blue-50/50 rounded-md hover:bg-blue-50 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>{retryingId === l.id ? 'Retrying...' : 'Retry Safely'}</span>
+                            </button>
+                          </>
+                        )}
+                        {confirmDeleteId === l.id ? (
+                          <div className="inline-flex items-center gap-1 pl-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteListing(l)}
+                              disabled={deletingId === l.id}
+                              className="px-2 py-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-md cursor-pointer"
+                            >
+                              {deletingId === l.id ? '...' : 'Confirm'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              disabled={deletingId === l.id}
+                              className="px-1.5 py-1 text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
                           <button
                             type="button"
-                            onClick={() => void handleRetryListing(l)}
-                            disabled={retryingId === l.id}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-600 border border-blue-200 bg-blue-50/50 rounded-md hover:bg-blue-50 cursor-pointer"
+                            onClick={() => setConfirmDeleteId(l.id)}
+                            title="Delete listing record from database"
+                            className="inline-flex items-center p-1.5 text-slate-400 hover:text-red-600 border border-transparent hover:border-red-200 hover:bg-red-50 rounded-md cursor-pointer"
                           >
-                            <RotateCcw className="w-3 h-3" />
-                            <span>{retryingId === l.id ? 'Retrying...' : 'Retry Safely'}</span>
+                            <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         )}
                       </div>

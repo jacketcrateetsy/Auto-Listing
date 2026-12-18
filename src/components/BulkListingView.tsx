@@ -6,17 +6,21 @@ import {
   Loader2,
   Play,
   Sparkles,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { useState } from 'react';
 import { readSheet } from 'read-excel-file/browser';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/apiClient';
+import { formatErrorMessage } from '../lib/formatError';
 import {
+  clearOwnedCollection,
   createBulkJobDocument,
   createListingDocument,
   createProductDocument,
-  logActivity,
+  deleteBulkJobDocument,
+  safeLogActivity,
   updateBulkJobDocument,
   updateListingDocument,
 } from '../services/firestoreService';
@@ -60,6 +64,10 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
   const [confirmedBulk, setConfirmedBulk] = useState(false);
   const [queueProgress, setQueueProgress] = useState<{ done: number; total: number; failed: number } | null>(null);
   const [feedback, setFeedback] = useState<{ tone: 'success' | 'error' | 'info'; message: string } | null>(null);
+  const [confirmDeleteJobId, setConfirmDeleteJobId] = useState<string | null>(null);
+  const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
+  const [confirmClearJobs, setConfirmClearJobs] = useState(false);
+  const [clearingJobs, setClearingJobs] = useState(false);
 
   const parseCsvText = (text: string): string[][] => {
     const clean = text.replace(/^\uFEFF/, '');
@@ -254,7 +262,7 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
         })
       );
 
-      await logActivity(user.uid, {
+      await safeLogActivity(user.uid, {
         action: 'Bulk AI Catalog Enrichment',
         entityType: 'ai',
         entityName: `${res.results.length} Imported Products`,
@@ -272,7 +280,7 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
     } catch (err) {
       setFeedback({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Bulk AI enrichment failed.',
+        message: formatErrorMessage(err, 'Bulk AI enrichment failed.'),
       });
     } finally {
       setEnriching(false);
@@ -388,14 +396,14 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
                     appKey: store.appKey,
                     mode: store.mode,
                   },
-                  query: prod.category,
+                  query: (prod.category || prod.name || '').slice(0, 200),
                 },
               }
             );
             const matchedCat = catRes.categories[0];
             if (!matchedCat && store.mode === 'live' && store.marketplaceType === 'daraz') {
               throw new Error(
-                `No matching Daraz leaf category found for "${prod.category || 'product'}". Map a valid category in Listing Workflow.`
+                `No matching Daraz leaf category found for "${prod.category || prod.name || 'product'}". Map a valid category in Listing Workflow.`
               );
             }
             const firstCat = matchedCat || { id: 'default', name: prod.category || 'General' };
@@ -468,7 +476,7 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
             });
             completed += 1;
           } catch (err) {
-            const errorMessage = err instanceof Error ? err.message : 'Bulk publish error';
+            const errorMessage = formatErrorMessage(err, 'Bulk publish error');
             if (listingId) {
               await updateListingDocument(listingId, {
                 status: 'failed',
@@ -499,7 +507,7 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
         failures: failures.slice(0, 50),
       });
 
-      await logActivity(user.uid, {
+      await safeLogActivity(user.uid, {
         action: 'Executed Bulk Listing Queue',
         entityType: 'bulk',
         entityName: jobName.trim(),
@@ -517,10 +525,53 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
     } catch (err) {
       setFeedback({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Bulk listing job failed.',
+        message: formatErrorMessage(err, 'Bulk listing job failed.'),
       });
     } finally {
       setRunningQueue(false);
+    }
+  };
+
+  const handleDeleteBulkJob = async (job: BulkListingJob) => {
+    if (!user || deletingJobId) return;
+    setDeletingJobId(job.id);
+    setFeedback(null);
+    try {
+      await deleteBulkJobDocument(job.id);
+      setConfirmDeleteJobId(null);
+      await safeLogActivity(user.uid, {
+        action: 'Deleted Bulk Job',
+        entityType: 'bulk',
+        entityName: job.name,
+        status: 'info',
+        details: 'Removed bulk listing job record from database.',
+      });
+      setFeedback({ tone: 'success', message: `Deleted bulk job "${job.name}" from the database.` });
+    } catch (err) {
+      setFeedback({ tone: 'error', message: formatErrorMessage(err, 'Failed to delete bulk job.') });
+    } finally {
+      setDeletingJobId(null);
+    }
+  };
+
+  const handleClearBulkJobs = async () => {
+    if (!user || clearingJobs) return;
+    setClearingJobs(true);
+    setFeedback(null);
+    try {
+      const removed = await clearOwnedCollection('bulkJobs', user.uid);
+      setConfirmClearJobs(false);
+      setFeedback({
+        tone: 'success',
+        message:
+          removed > 0
+            ? `Cleared ${removed} bulk job record(s) from the database.`
+            : 'Bulk job history is already empty.',
+      });
+    } catch (err) {
+      setFeedback({ tone: 'error', message: formatErrorMessage(err, 'Failed to clear bulk job history.') });
+    } finally {
+      setClearingJobs(false);
     }
   };
 
@@ -791,16 +842,48 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
 
       {/* Bulk Job History & Failure Reports */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-        <div className="flex items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="font-display text-base font-semibold text-slate-900">
               Bulk Queue History & Failure Reports
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Monitor batch completion counts and export per-SKU failure logs.
+              Monitor batch completion counts, delete old batches, and export per-SKU failure logs.
             </p>
           </div>
-          <FileSpreadsheet className="w-4 h-4 text-slate-400" />
+          <div className="flex items-center gap-2">
+            {bulkJobs.length > 0 && !confirmClearJobs && (
+              <button
+                type="button"
+                onClick={() => setConfirmClearJobs(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md hover:bg-red-100 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Clear History</span>
+              </button>
+            )}
+            {confirmClearJobs && (
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleClearBulkJobs()}
+                  disabled={clearingJobs}
+                  className="px-2.5 py-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-md cursor-pointer"
+                >
+                  {clearingJobs ? 'Clearing...' : 'Confirm Clear'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearJobs(false)}
+                  disabled={clearingJobs}
+                  className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+            <FileSpreadsheet className="w-4 h-4 text-slate-400" />
+          </div>
         </div>
 
         {bulkJobs.length === 0 ? (
@@ -841,6 +924,36 @@ export function BulkListingView({ stores, products, bulkJobs }: BulkListingViewP
                       >
                         <Download className="w-3 h-3" />
                         <span>Export Failures CSV</span>
+                      </button>
+                    )}
+                    {confirmDeleteJobId === job.id ? (
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteBulkJob(job)}
+                          disabled={deletingJobId === job.id}
+                          className="px-2 py-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-md cursor-pointer"
+                        >
+                          {deletingJobId === job.id ? 'Deleting...' : 'Confirm'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteJobId(null)}
+                          disabled={deletingJobId === job.id}
+                          className="px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteJobId(job.id)}
+                        title="Delete bulk job"
+                        aria-label="Delete bulk job"
+                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     )}
                   </div>

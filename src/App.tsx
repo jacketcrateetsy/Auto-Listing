@@ -301,7 +301,18 @@ function WorkspaceShell() {
           {activeTab === 'bulk-listing' && (
             <BulkListingView stores={stores} products={products} bulkJobs={bulkJobs} />
           )}
-          {activeTab === 'settings' && <SettingsView settings={appSettings} />}
+          {activeTab === 'settings' && (
+            <SettingsView
+              settings={appSettings}
+              stores={stores}
+              counts={{
+                products: products.length,
+                listings: listings.length,
+                bulkJobs: bulkJobs.length,
+                activities: activities.length,
+              }}
+            />
+          )}
         </main>
       </div>
     </div>

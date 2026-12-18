@@ -15,10 +15,13 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest, buildApiUrl, getApiBaseUrl } from '../lib/apiClient';
+import { formatErrorMessage } from '../lib/formatError';
 import {
   createStoreDocument,
+  deleteListingsForStore,
   deleteStoreDocument,
   logActivity,
+  safeLogActivity,
   updateStoreDocument,
 } from '../services/firestoreService';
 import type {
@@ -955,7 +958,7 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
         secretFingerprint: '',
         lastTestMessage: 'Store disconnected and encrypted credentials wiped from backend vault.',
       });
-      await logActivity(user.uid, {
+      await safeLogActivity(user.uid, {
         action: 'Disconnected Store & Wiped Vault',
         entityType: 'credentials',
         entityName: store.displayName,
@@ -969,10 +972,7 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
     } catch (err) {
       setFeedback({
         tone: 'error',
-        message:
-          err instanceof Error
-            ? `Failed to disconnect store: ${err.message}`
-            : 'Failed to disconnect store because credential deletion could not be verified.',
+        message: `Failed to disconnect store: ${formatErrorMessage(err, 'credential deletion could not be verified.')}`,
       });
     } finally {
       setConfirmAction(null);
@@ -988,25 +988,26 @@ export function StoreConnectionsView({ stores }: StoreConnectionsViewProps) {
       await apiRequest(`/api/stores/${encodeURIComponent(store.id)}/credentials`, {
         method: 'DELETE',
       });
+      const removedListings = await deleteListingsForStore(user.uid, store.id);
       await deleteStoreDocument(store.id);
-      await logActivity(user.uid, {
+      await safeLogActivity(user.uid, {
         action: 'Removed Store Connection',
         entityType: 'store',
         entityName: store.displayName,
         status: 'info',
-        details: 'Deleted store configuration and verified encrypted credential deletion.',
+        details: `Deleted store configuration, ${removedListings} linked listing(s), and verified encrypted credential deletion.`,
       });
       setFeedback({
         tone: 'success',
-        message: `Store "${store.displayName}" deleted successfully.`,
+        message:
+          removedListings > 0
+            ? `Store "${store.displayName}" and ${removedListings} linked listing record(s) deleted from the database.`
+            : `Store "${store.displayName}" deleted successfully.`,
       });
     } catch (err) {
       setFeedback({
         tone: 'error',
-        message:
-          err instanceof Error
-            ? `Failed to delete store: ${err.message}`
-            : 'Failed to delete store because credential deletion could not be verified.',
+        message: `Failed to delete store: ${formatErrorMessage(err, 'credential deletion could not be verified.')}`,
       });
     } finally {
       setConfirmAction(null);

@@ -124,6 +124,11 @@ export interface MarketplaceContentAdaptation {
   formattingNotes: string;
 }
 
+export interface AiWebSource {
+  title?: string;
+  url: string;
+}
+
 export interface ProductAiMetadata {
   keyFeatures: string[];
   searchKeywords: string[];
@@ -143,6 +148,14 @@ export interface ProductAiMetadata {
   imageAltTexts?: ProductImageAltText[];
   targetStoreId?: string;
   marketplaceAdaptation?: MarketplaceContentAdaptation;
+  urduName?: string;
+  buyerPromotionImage?: string;
+  videoUrl?: string;
+  specialPrice?: number;
+  productVolume?: string;
+  dangerousGoods?: string;
+  webSources?: AiWebSource[];
+  modelUsed?: string;
 }
 
 export interface UniversalProduct {
@@ -249,6 +262,9 @@ export interface ActivityLog {
 
 export interface AiGeneratedProductAnalysis {
   title: string;
+  urduName?: string;
+  brand?: string;
+  suggestedSku?: string;
   seoDescription: string;
   keyFeatures: string[];
   searchKeywords: string[];
@@ -256,16 +272,96 @@ export interface AiGeneratedProductAnalysis {
   specifications: Array<{
     key: string;
     value: string;
-    source: 'visual' | 'user_provided';
+    source: 'visual' | 'user_provided' | 'web_search';
   }>;
   highlights: string[];
   visibleCharacteristics: string[];
   imageAltTexts: string[];
+  packageWeight?: number;
+  packageLength?: number;
+  packageWidth?: number;
+  packageHeight?: number;
+  productVolume?: string;
+  dangerousGoods?: string;
+  suggestedPrice?: number;
+  specialPrice?: number;
   language: string;
   marketplaceAdaptation?: MarketplaceContentAdaptation;
+  webSources?: AiWebSource[];
+  modelUsed?: string;
   missingInfoQuestions: Array<{
     field: string;
     question: string;
     reason: string;
   }>;
 }
+
+export interface AiSelectCategoryResult {
+  categoryId: string;
+  categoryName: string;
+  reason: string;
+  modelUsed?: string;
+}
+
+export interface AiFillListingFieldsResult {
+  mappedAttributes: Record<string, string | number | boolean>;
+  listingFields: {
+    listingTitle?: string;
+    urduName?: string;
+    brand?: string;
+    description?: string;
+    highlights?: string[];
+    packageWeight?: number;
+    packageLength?: number;
+    packageWidth?: number;
+    packageHeight?: number;
+    productVolume?: string;
+    dangerousGoods?: string;
+    sellerSku?: string;
+  };
+  webSources?: AiWebSource[];
+  modelUsed?: string;
+}
+
+export interface AiRefineSuggestionsResult {
+  title: string;
+  urduName: string;
+  brand?: string;
+  condition?: string;
+  seoDescription: string;
+  keyFeatures: string[];
+  highlights: string[];
+  searchKeywords: string[];
+  imageAltTexts?: string[];
+  packageWeight?: number;
+  packageLength?: number;
+  packageWidth?: number;
+  packageHeight?: number;
+  productVolume?: string;
+  dangerousGoods?: string;
+  specifications: Array<{
+    key: string;
+    value: string;
+    source: 'visual' | 'user_provided' | 'web_search';
+  }>;
+  refinedAnswers: Array<{
+    field: string;
+    originalAnswer: string;
+    seoValue: string;
+  }>;
+  resolvedFromWeb: Array<{
+    field: string;
+    value: string;
+    sourceNote: string;
+  }>;
+  remainingQuestions: Array<{
+    field: string;
+    question: string;
+    reason: string;
+  }>;
+  marketplaceAdaptation?: MarketplaceContentAdaptation;
+  webSources: AiWebSource[];
+  modelUsed?: string;
+  summary: string;
+}
+

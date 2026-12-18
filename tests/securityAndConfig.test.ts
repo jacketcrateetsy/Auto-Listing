@@ -23,7 +23,15 @@ import {
   saveStoreCredentials,
   setCredentialProviderForTesting,
 } from '../server/services/credentialVault.ts';
-import { safeParseGeminiJson } from '../server/services/geminiService.ts';
+import {
+  GEMINI_FALLBACK_MODEL,
+  GEMINI_PRIMARY_MODEL,
+  executeWithGeminiFallback,
+  getGeminiModelOrder,
+  resetGeminiModelCooldownsForTesting,
+  safeParseGeminiJson,
+} from '../server/services/geminiService.ts';
+import { formatErrorMessage } from '../src/lib/formatError.ts';
 import {
   LocalMediaStorageProvider,
   type MediaStorageProvider,
@@ -427,5 +435,72 @@ describe('Frontend API base URL resolution and Gemini JSON parsing', () => {
     assert.deepEqual(safeParseGeminiJson<{ title: string }>('```json\n{"title":"Cup"}\n```'), { title: 'Cup' });
     assert.throws(() => safeParseGeminiJson('not json'));
     assert.throws(() => safeParseGeminiJson('[1, 2, 3]'));
+  });
+
+  it('routes to gemini-3.5-flash-lite on 429 and auto-resumes gemini-4-hydrogen after cooldown', async () => {
+    resetGeminiModelCooldownsForTesting();
+    let now = 1_000_000;
+    let called: string[] = [];
+
+    // 1. Primary hits 429 with retryDelay 45s -> falls back immediately
+    const first = await executeWithGeminiFallback(
+      async (model) => {
+        called.push(model);
+        if (model === GEMINI_PRIMARY_MODEL) {
+          throw new Error('{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 45s."}}');
+        }
+        return 'ok-fallback';
+      },
+      () => now
+    );
+    assert.equal(first.modelUsed, GEMINI_FALLBACK_MODEL);
+    assert.equal(first.result, 'ok-fallback');
+    assert.deepEqual(called, [GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL]);
+
+    // 2. During cooldown (10s later), skips primary and calls fallback directly
+    now += 10_000;
+    called = [];
+    assert.equal(getGeminiModelOrder(now)[0], GEMINI_FALLBACK_MODEL);
+    const second = await executeWithGeminiFallback(
+      async (model) => {
+        called.push(model);
+        return 'ok-cached-fallback';
+      },
+      () => now
+    );
+    assert.equal(second.modelUsed, GEMINI_FALLBACK_MODEL);
+    assert.deepEqual(called, [GEMINI_FALLBACK_MODEL]);
+
+    // 3. After cooldown expires (+40s = 50s total), resumes primary automatically
+    now += 40_000;
+    called = [];
+    assert.equal(getGeminiModelOrder(now)[0], GEMINI_PRIMARY_MODEL);
+    const third = await executeWithGeminiFallback(
+      async (model) => {
+        called.push(model);
+        return 'ok-primary-resumed';
+      },
+      () => now
+    );
+    assert.equal(third.modelUsed, GEMINI_PRIMARY_MODEL);
+    assert.deepEqual(called, [GEMINI_PRIMARY_MODEL]);
+    resetGeminiModelCooldownsForTesting();
+  });
+
+  it('formats Firestore and Gemini JSON errors into readable messages while preserving causes', () => {
+    const fsErr = JSON.stringify({
+      error: 'Missing or insufficient permissions.',
+      operationType: 'delete',
+      path: 'activities/abc',
+    });
+    assert.match(formatErrorMessage(fsErr), /permission denied.*delete.*activities\/abc/i);
+
+    const geminiErr =
+      'Image uploaded, but AI analysis failed: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota. Please retry in 32s."}}';
+    const formatted = formatErrorMessage(geminiErr);
+    assert.match(formatted, /Image uploaded, but AI analysis failed:/);
+    assert.match(formatted, /429/);
+    assert.match(formatted, /32 seconds/);
+    assert.match(formatErrorMessage(new Error('Failed to fetch')), /Network error/i);
   });
 });

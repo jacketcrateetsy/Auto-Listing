@@ -7,13 +7,17 @@ import {
   Send,
   Sparkles,
   Store,
+  Trash2,
 } from 'lucide-react';
 import { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { formatErrorMessage } from '../lib/formatError';
 import {
+  clearActivityLogs,
   createProductDocument,
   createStoreDocument,
-  logActivity,
+  deleteActivityDocument,
+  safeLogActivity,
 } from '../services/firestoreService';
 import type {
   ActivityLog,
@@ -57,7 +61,11 @@ export function DashboardView({
 }: DashboardViewProps) {
   const { user } = useAuth();
   const [seeding, setSeeding] = useState(false);
-  const [seedMessage, setSeedMessage] = useState<string | null>(null);
+  const [seedMessage, setSeedMessage] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
+  const [confirmClearLogs, setConfirmClearLogs] = useState(false);
+  const [clearingLogs, setClearingLogs] = useState(false);
+  const [deletingActivityId, setDeletingActivityId] = useState<string | null>(null);
+  const [activityFeedback, setActivityFeedback] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
 
   const connectedStoresCount = stores.filter(
     (s) => s.status === 'connected' || s.status === 'demo'
@@ -156,7 +164,7 @@ export function DashboardView({
         status: 'ready',
       });
 
-      await logActivity(user.uid, {
+      await safeLogActivity(user.uid, {
         action: 'Loaded Sample Workspace',
         entityType: 'store',
         entityName: 'Daraz PK Demo & Shopify Demo + 2 Products',
@@ -164,11 +172,51 @@ export function DashboardView({
         details: 'Initialized clearly-labeled Demo Mode store adapters and sample universal products.',
       });
 
-      setSeedMessage('Sample Demo Mode stores and universal products added.');
+      setSeedMessage({ tone: 'info', text: 'Sample Demo Mode stores and universal products added.' });
     } catch (err) {
-      setSeedMessage(err instanceof Error ? err.message : 'Failed to load sample data.');
+      setSeedMessage({
+        tone: 'error',
+        text: formatErrorMessage(err, 'Failed to load sample data.'),
+      });
     } finally {
       setSeeding(false);
+    }
+  };
+
+  const handleClearAllLogs = async () => {
+    if (!user || clearingLogs) return;
+    setClearingLogs(true);
+    setActivityFeedback(null);
+    try {
+      const removed = await clearActivityLogs(user.uid);
+      setConfirmClearLogs(false);
+      setActivityFeedback({
+        tone: 'success',
+        text: removed > 0 ? `Cleared ${removed} activity log(s) from the database.` : 'Activity log is already empty.',
+      });
+    } catch (err) {
+      setActivityFeedback({
+        tone: 'error',
+        text: formatErrorMessage(err, 'Failed to clear activity logs.'),
+      });
+    } finally {
+      setClearingLogs(false);
+    }
+  };
+
+  const handleDeleteActivity = async (activityId: string) => {
+    if (!user || deletingActivityId) return;
+    setDeletingActivityId(activityId);
+    setActivityFeedback(null);
+    try {
+      await deleteActivityDocument(activityId);
+    } catch (err) {
+      setActivityFeedback({
+        tone: 'error',
+        text: formatErrorMessage(err, 'Failed to delete activity log entry.'),
+      });
+    } finally {
+      setDeletingActivityId(null);
     }
   };
 
@@ -270,8 +318,14 @@ export function DashboardView({
       </div>
 
       {seedMessage && (
-        <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-800">
-          {seedMessage}
+        <div
+          className={`p-3 border rounded-lg text-xs ${
+            seedMessage.tone === 'error'
+              ? 'bg-red-50 border-red-200 text-red-800'
+              : 'bg-blue-50 border-blue-200 text-blue-800'
+          }`}
+        >
+          {seedMessage.text}
         </div>
       )}
 
@@ -330,17 +384,64 @@ export function DashboardView({
         </section>
 
         <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6">
-          <div className="flex items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="font-display text-base font-semibold text-slate-900">Recent Activities</h2>
               <p className="mt-1 text-xs text-slate-500">
                 Real-time log of store tests, AI analyses, credential updates, and listing submissions.
               </p>
             </div>
-            <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap shrink-0">
-              {activities.length} events
-            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                {activities.length} events
+              </span>
+              {activities.length > 0 && !confirmClearLogs && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmClearLogs(true);
+                    setActivityFeedback(null);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md hover:bg-red-100 whitespace-nowrap cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Clear Logs</span>
+                </button>
+              )}
+              {confirmClearLogs && (
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleClearAllLogs()}
+                    disabled={clearingLogs}
+                    className="px-2.5 py-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-md whitespace-nowrap cursor-pointer"
+                  >
+                    {clearingLogs ? 'Clearing...' : 'Confirm Clear'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearLogs(false)}
+                    disabled={clearingLogs}
+                    className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md whitespace-nowrap cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
+
+          {activityFeedback && (
+            <div
+              className={`mt-4 p-2.5 border rounded-lg text-xs ${
+                activityFeedback.tone === 'error'
+                  ? 'bg-red-50 border-red-200 text-red-800'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              }`}
+            >
+              {activityFeedback.text}
+            </div>
+          )}
 
           {activities.length === 0 ? (
             <div className="mt-6 py-10 text-center border border-dashed border-slate-200 rounded-lg">
@@ -358,7 +459,8 @@ export function DashboardView({
                     <th className="py-2.5 pr-4">Action</th>
                     <th className="py-2.5 pr-4">Target</th>
                     <th className="py-2.5 pr-4">Outcome</th>
-                    <th className="py-2.5 text-right">Time</th>
+                    <th className="py-2.5 pr-2 text-right">Time</th>
+                    <th className="py-2.5 text-right w-8" aria-label="Delete" />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-xs">
@@ -391,8 +493,20 @@ export function DashboardView({
                           }
                         />
                       </td>
-                      <td className="py-3 text-right text-slate-500 tabular-nums whitespace-nowrap">
+                      <td className="py-3 pr-2 text-right text-slate-500 tabular-nums whitespace-nowrap">
                         {formatTimestamp(act.createdAt)}
+                      </td>
+                      <td className="py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteActivity(act.id)}
+                          disabled={deletingActivityId === act.id}
+                          title="Delete log entry"
+                          aria-label="Delete log entry"
+                          className="p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </td>
                     </tr>
                   ))}

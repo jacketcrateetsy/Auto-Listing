@@ -1,6 +1,6 @@
 import { Package } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { auth } from '../lib/firebase';
+import { useAuth } from '../context/AuthContext';
 import { buildApiUrl } from '../lib/apiBaseUrl';
 
 interface SecureMediaImageProps {
@@ -10,6 +10,7 @@ interface SecureMediaImageProps {
 }
 
 export function SecureMediaImage({ src, alt, className }: SecureMediaImageProps) {
+  const { user } = useAuth();
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(() => {
     if (src.startsWith('https://') || src.startsWith('http://') || src.startsWith('data:image/')) {
       return src;
@@ -35,10 +36,10 @@ export function SecureMediaImage({ src, alt, className }: SecureMediaImageProps)
 
     let cancelled = false;
     let objectUrl: string | null = null;
+    setResolvedSrc(null);
 
     const loadAuthenticatedMedia = async () => {
       try {
-        const user = auth.currentUser;
         if (!user || !user.emailVerified) return;
         const idToken = await user.getIdToken();
         const res = await fetch(buildApiUrl(src), {
@@ -62,7 +63,7 @@ export function SecureMediaImage({ src, alt, className }: SecureMediaImageProps)
         URL.revokeObjectURL(objectUrl);
       }
     };
-  }, [src]);
+  }, [src, user?.uid, user?.emailVerified]);
 
   if (!resolvedSrc) {
     return (
@@ -77,6 +78,7 @@ export function SecureMediaImage({ src, alt, className }: SecureMediaImageProps)
       src={resolvedSrc}
       alt={alt}
       referrerPolicy="no-referrer"
+      onError={() => setResolvedSrc(null)}
       className={className}
     />
   );

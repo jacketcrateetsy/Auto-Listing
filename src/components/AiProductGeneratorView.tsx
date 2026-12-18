@@ -2,6 +2,7 @@ import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
+  ExternalLink,
   Eye,
   FileEdit,
   Globe,
@@ -12,21 +13,34 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Sparkles,
   Store,
   Trash2,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/apiClient';
 import {
+  DANGEROUS_GOODS_FLAGS,
+  DANGEROUS_GOODS_LABELS,
+  INTERNAL_PRODUCT_ATTRIBUTE_KEYS,
+  computePackageVolumeLabel,
+  normalizeDangerousGoods,
+  parseDangerousGoodsFlags,
+  type DangerousGoodsFlag,
+} from '../lib/darazFields';
+import { formatErrorMessage } from '../lib/formatError';
+import {
   createProductDocument,
-  logActivity,
+  safeLogActivity,
   updateProductDocument,
 } from '../services/firestoreService';
 import type {
   AdapterContentProfile,
   AiGeneratedProductAnalysis,
+  AiRefineSuggestionsResult,
+  AiWebSource,
   MarketplaceContentAdaptation,
   MarketplaceType,
   ProductStatus,
@@ -73,8 +87,8 @@ const CONDITION_OPTIONS = [
   'Used',
 ] as const;
 
-const MAX_UPLOAD_IMAGE_BYTES = 8 * 1024 * 1024;
-const TARGET_COMPRESSED_BYTES = Math.floor(7.5 * 1024 * 1024);
+const MAX_UPLOAD_IMAGE_BYTES = 3 * 1024 * 1024;
+const TARGET_COMPRESSED_BYTES = Math.floor(2.7 * 1024 * 1024);
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -164,6 +178,8 @@ function convertImageFileToJpegDataUrl(file: File): Promise<string> {
           { maxDim: 2048, quality: 0.78 },
           { maxDim: 1600, quality: 0.72 },
           { maxDim: 1280, quality: 0.65 },
+          { maxDim: 1024, quality: 0.6 },
+          { maxDim: 800, quality: 0.55 },
         ];
 
         for (const { maxDim, quality } of attempts) {
@@ -185,7 +201,7 @@ function convertImageFileToJpegDataUrl(file: File): Promise<string> {
 
         reject(
           new Error(
-            `"${file.name}" is still too large after compression. Please upload an image under 8 MB.`
+            `"${file.name}" is still too large after compression. Please upload an image under 3 MB for Daraz compatibility.`
           )
         );
       } catch {
@@ -217,7 +233,10 @@ async function prepareImageDataUrl(file: File): Promise<string> {
   const headerBytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
   const detectedMime = detectImageMimeFromBytes(headerBytes);
 
-  if (detectedMime && file.size <= MAX_UPLOAD_IMAGE_BYTES) {
+  if (
+    (detectedMime === 'image/jpeg' || detectedMime === 'image/png') &&
+    file.size <= MAX_UPLOAD_IMAGE_BYTES
+  ) {
     const rawDataUrl = await readFileAsDataUrl(file);
     const commaIdx = rawDataUrl.indexOf(',');
     if (commaIdx !== -1) {
@@ -251,6 +270,9 @@ export function AiProductGeneratorView({
   const [activeProductId, setActiveProductId] = useState<string | null>(
     editingProductId || null
   );
+  const lastSavedIdRef = useRef<string | null>(null);
+  const justCreatedIdRef = useRef<string | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
 
   // Source Input State (optional fields can remain empty)
   const [productTitleHint, setProductTitleHint] = useState('');
@@ -265,13 +287,17 @@ export function AiProductGeneratorView({
   // Images & per-image alt texts
   const [imageUrls, setImageUrls] = useState<string[]>([]);
   const [imageAltTexts, setImageAltTexts] = useState<string[]>([]);
+  const [buyerPromotionImage, setBuyerPromotionImage] = useState('');
+  const [videoUrl, setVideoUrl] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [uploadingPromo, setUploadingPromo] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
-  // Core Catalog / Pricing / Inventory Fields
+  // Core Catalog / Pricing / Inventory / Daraz Fields
   const [sku, setSku] = useState('');
   const [price, setPrice] = useState('');
+  const [specialPrice, setSpecialPrice] = useState('');
   const [cost, setCost] = useState('');
   const [currency, setCurrency] = useState('PKR');
   const [stockQuantity, setStockQuantity] = useState('');
@@ -279,16 +305,21 @@ export function AiProductGeneratorView({
   const [length, setLength] = useState('');
   const [width, setWidth] = useState('');
   const [height, setHeight] = useState('');
+  const [productVolume, setProductVolume] = useState('');
+  const [dangerousGoods, setDangerousGoods] = useState('None');
   const [catalogStatus, setCatalogStatus] = useState<ProductStatus>('ready');
 
   // Editable Generated / Catalog Fields
   const [title, setTitle] = useState('');
+  const [urduName, setUrduName] = useState('');
   const [seoDescription, setSeoDescription] = useState('');
   const [suggestedCategory, setSuggestedCategory] = useState('');
   const [keyFeaturesText, setKeyFeaturesText] = useState('');
   const [highlightsText, setHighlightsText] = useState('');
   const [keywordsText, setKeywordsText] = useState('');
   const [visibleCharacteristicsText, setVisibleCharacteristicsText] = useState('');
+  const [webSources, setWebSources] = useState<AiWebSource[]>([]);
+  const [modelUsed, setModelUsed] = useState('');
   const [specs, setSpecs] = useState<Array<{ key: string; value: string; source: string }>>([]);
   const [variants, setVariants] = useState<ProductVariant[]>([]);
   const [missingQuestions, setMissingQuestions] = useState<
@@ -307,6 +338,16 @@ export function AiProductGeneratorView({
   const [previewImageIdx, setPreviewImageIdx] = useState(0);
   const [analyzing, setAnalyzing] = useState(false);
   const [adapting, setAdapting] = useState(false);
+  const [refining, setRefining] = useState<'research' | 'refine' | null>(null);
+  const [additionalSuggestion, setAdditionalSuggestion] = useState('');
+  const [refineSummary, setRefineSummary] = useState('');
+  const [refinedPreview, setRefinedPreview] = useState<
+    Array<{ field: string; originalAnswer: string; seoValue: string }>
+  >([]);
+  const [resolvedFromWeb, setResolvedFromWeb] = useState<
+    Array<{ field: string; value: string; sourceNote: string }>
+  >([]);
+  const [refineError, setRefineError] = useState<string | null>(null);
   const [confirmedAccurate, setConfirmedAccurate] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -348,17 +389,28 @@ export function AiProductGeneratorView({
     setError(null);
     setUploadError(null);
     setSavedNotice(null);
+    setAdditionalSuggestion('');
+    setRefineSummary('');
+    setRefinedPreview([]);
+    setResolvedFromWeb([]);
+    setRefineError(null);
 
     const meta = product.aiMetadata;
     const attrs = product.attributes || {};
 
     setProductTitleHint(product.name || '');
     setTitle(product.name || '');
+    setUrduName(String(attrs.urduName ?? meta?.urduName ?? '').trim());
     setSeoDescription(product.description || '');
     setRawSupplierInfo(meta?.rawSupplierInfo || '');
     setBrandHint(product.brand || '');
     setSku(product.sku || '');
     setPrice(product.price ? String(product.price) : '');
+    const rawSpecial =
+      attrs.specialPrice !== undefined && attrs.specialPrice !== ''
+        ? Number(attrs.specialPrice)
+        : Number(meta?.specialPrice || 0);
+    setSpecialPrice(Number.isFinite(rawSpecial) && rawSpecial > 0 ? String(rawSpecial) : '');
     setCost(attrs.Cost !== undefined && attrs.Cost !== '' ? String(attrs.Cost) : '');
     setCondition(typeof attrs.Condition === 'string' ? attrs.Condition : '');
     setCurrency(product.currency || 'PKR');
@@ -369,7 +421,14 @@ export function AiProductGeneratorView({
     setLength(product.dimensions?.length ? String(product.dimensions.length) : '');
     setWidth(product.dimensions?.width ? String(product.dimensions.width) : '');
     setHeight(product.dimensions?.height ? String(product.dimensions.height) : '');
-    setSuggestedCategory(product.category || meta?.suggestedCategory || '');
+    setProductVolume(String(attrs.productVolume ?? meta?.productVolume ?? '').trim());
+    setDangerousGoods(normalizeDangerousGoods(attrs.dangerousGoods ?? meta?.dangerousGoods ?? 'None'));
+    setBuyerPromotionImage(String(attrs.buyerPromotionImage ?? meta?.buyerPromotionImage ?? '').trim());
+    setVideoUrl(String(attrs.videoUrl ?? meta?.videoUrl ?? '').trim());
+    setWebSources(Array.isArray(meta?.webSources) ? meta.webSources : []);
+    setModelUsed(meta?.modelUsed || '');
+    // Do NOT restore AI-suggested category if the saved catalog product has none.
+    setSuggestedCategory(product.category || '');
     setCatalogStatus(product.status || 'ready');
 
     const imgs = Array.isArray(product.images) ? product.images : [];
@@ -387,9 +446,8 @@ export function AiProductGeneratorView({
     setKeywordsText((meta?.searchKeywords || []).join(', '));
     setVisibleCharacteristicsText((meta?.visibleCharacteristics || []).join('\n'));
 
-    const reservedAttrKeys = new Set(['Cost', 'Condition']);
     const loadedSpecs = Object.entries(attrs)
-      .filter(([k]) => !reservedAttrKeys.has(k))
+      .filter(([k]) => !INTERNAL_PRODUCT_ATTRIBUTE_KEYS.has(k))
       .map(([key, value]) => ({
         key,
         value: String(value),
@@ -438,13 +496,22 @@ export function AiProductGeneratorView({
 
   useEffect(() => {
     if (!editingProductId) return;
+    if (editingProductId === lastSavedIdRef.current) {
+      lastSavedIdRef.current = null;
+      return;
+    }
     const found = products.find((p) => p.id === editingProductId);
     if (found) {
       loadProductIntoEditor(found);
+    } else if (editingProductId !== justCreatedIdRef.current) {
+      setActiveProductId(null);
+      onSelectEditingProduct?.(null);
     }
   }, [editingProductId]);
 
   const handleResetToNewDraft = () => {
+    lastSavedIdRef.current = null;
+    justCreatedIdRef.current = null;
     setActiveProductId(null);
     onSelectEditingProduct?.(null);
     setProductTitleHint('');
@@ -456,23 +523,31 @@ export function AiProductGeneratorView({
     setCustomLanguage('');
     setImageUrls([]);
     setImageAltTexts([]);
+    setBuyerPromotionImage('');
+    setVideoUrl('');
     setPreviewImageIdx(0);
     setSku('');
     setPrice('');
+    setSpecialPrice('');
     setCost('');
     setStockQuantity('');
     setWeight('');
     setLength('');
     setWidth('');
     setHeight('');
+    setProductVolume('');
+    setDangerousGoods('None');
     setCatalogStatus('ready');
     setTitle('');
+    setUrduName('');
     setSeoDescription('');
     setSuggestedCategory('');
     setKeyFeaturesText('');
     setHighlightsText('');
     setKeywordsText('');
     setVisibleCharacteristicsText('');
+    setWebSources([]);
+    setModelUsed('');
     setSpecs([]);
     setVariants([]);
     setMissingQuestions([]);
@@ -481,6 +556,11 @@ export function AiProductGeneratorView({
     setAdaptedBulletsText('');
     setAdaptedTagsText('');
     setConfirmedAccurate(false);
+    setAdditionalSuggestion('');
+    setRefineSummary('');
+    setRefinedPreview([]);
+    setResolvedFromWeb([]);
+    setRefineError(null);
     setError(null);
     setUploadError(null);
     setSavedNotice(null);
@@ -494,6 +574,10 @@ export function AiProductGeneratorView({
     if (!user) return;
     setAnalyzing(true);
     setError(null);
+    setRefineError(null);
+    setRefineSummary('');
+    setRefinedPreview([]);
+    setResolvedFromWeb([]);
     if (source === 'manual') {
       setUploadError(null);
     }
@@ -522,8 +606,52 @@ export function AiProductGeneratorView({
 
       setTitle(result.title);
       setProductTitleHint(result.title);
+      if (result.urduName?.trim()) {
+        setUrduName(result.urduName.trim());
+      }
+      if (result.brand?.trim() && !brandHint.trim()) {
+        setBrandHint(result.brand.trim());
+      }
+      if (result.suggestedSku?.trim() && !sku.trim()) {
+        setSku(result.suggestedSku.trim());
+      }
+      const nextPrice =
+        result.suggestedPrice && result.suggestedPrice > 0 && (!price.trim() || Number(price) <= 0)
+          ? result.suggestedPrice
+          : Number(price) || 0;
+      if (result.suggestedPrice && result.suggestedPrice > 0 && (!price.trim() || Number(price) <= 0)) {
+        setPrice(String(result.suggestedPrice));
+      }
+      if (
+        result.specialPrice &&
+        result.specialPrice > 0 &&
+        (nextPrice <= 0 || result.specialPrice < nextPrice) &&
+        (!specialPrice.trim() || Number(specialPrice) <= 0)
+      ) {
+        setSpecialPrice(String(result.specialPrice));
+      }
+      if (result.packageWeight && result.packageWeight > 0 && (!weight.trim() || Number(weight) <= 0)) {
+        setWeight(String(result.packageWeight));
+      }
+      if (result.packageLength && result.packageLength > 0 && (!length.trim() || Number(length) <= 0)) {
+        setLength(String(result.packageLength));
+      }
+      if (result.packageWidth && result.packageWidth > 0 && (!width.trim() || Number(width) <= 0)) {
+        setWidth(String(result.packageWidth));
+      }
+      if (result.packageHeight && result.packageHeight > 0 && (!height.trim() || Number(height) <= 0)) {
+        setHeight(String(result.packageHeight));
+      }
+      if (result.productVolume?.trim()) {
+        setProductVolume(result.productVolume.trim());
+      }
+      if (result.dangerousGoods?.trim()) {
+        setDangerousGoods(normalizeDangerousGoods(result.dangerousGoods));
+      }
+
       setSeoDescription(result.seoDescription);
-      setSuggestedCategory(result.suggestedCategory);
+      // Intentionally do NOT auto-fill `suggestedCategory` during AI image analysis;
+      // Daraz category is chosen from the live Daraz dropdown inside Listing Workflow.
       setKeyFeaturesText(result.keyFeatures.join('\n'));
       setHighlightsText(result.highlights.join('\n'));
       setKeywordsText(result.searchKeywords.join(', '));
@@ -531,6 +659,8 @@ export function AiProductGeneratorView({
       setSpecs(result.specifications);
       setMissingQuestions(result.missingInfoQuestions);
       setMissingAnswers({});
+      setWebSources(Array.isArray(result.webSources) ? result.webSources : []);
+      setModelUsed(result.modelUsed || '');
 
       if (urlsToAnalyze.length > 0) {
         setImageAltTexts(
@@ -545,15 +675,20 @@ export function AiProductGeneratorView({
       }
 
       setRightTab('editor');
+      const sourceNote =
+        result.webSources && result.webSources.length > 0
+          ? ` Checked ${result.webSources.length} web source(s).`
+          : '';
+      const modelNote = result.modelUsed ? ` (${result.modelUsed})` : '';
       setSavedNotice({
         message:
           source === 'auto'
-            ? 'Image uploaded and analyzed successfully. Review the generated title, description, and specs below, then save to catalog.'
-            : `AI Analysis Complete. Generated title, description, visible characteristics, and alt text from ${urlsToAnalyze.length > 0 ? `${urlsToAnalyze.length} image(s)` : 'product details'}. Review and confirm below.`,
+            ? `Image uploaded and analyzed${modelNote}.${sourceNote} Review the SEO-friendly Daraz fields below, refine any remaining details if needed, and save to catalog.`
+            : `AI analysis complete${modelNote}.${sourceNote} Generated web-researched SEO title, Urdu name, Daraz fields, highlights, specs, and alt text.`,
         productId: '',
       });
 
-      await logActivity(user.uid, {
+      void safeLogActivity(user.uid, {
         action:
           source === 'auto'
             ? 'Generated AI Product Listing via Auto-Upload'
@@ -561,15 +696,13 @@ export function AiProductGeneratorView({
         entityType: 'ai',
         entityName: result.title,
         status: 'info',
-        details: `Language: ${effectiveLanguage}. Store: ${selectedStore ? selectedStore.displayName : 'Universal'}. Analyzed ${urlsToAnalyze.length} image(s); flagged ${result.missingInfoQuestions.length} confirmation item(s).`,
+        details: `Language: ${effectiveLanguage}. Model: ${result.modelUsed || 'default'}. Analyzed ${urlsToAnalyze.length} image(s); ${result.webSources?.length || 0} web source(s); ${result.missingInfoQuestions.length} confirmation item(s).`,
       });
     } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : source === 'auto'
-            ? 'AI image analysis failed.'
-            : 'Gemini AI product analysis failed.';
+      const msg = formatErrorMessage(
+        err,
+        source === 'auto' ? 'AI image analysis failed.' : 'AI product analysis failed.'
+      );
       setError(msg);
       if (source === 'auto') {
         setUploadError(`Image uploaded, but AI analysis failed: ${msg}`);
@@ -606,8 +739,7 @@ export function AiProductGeneratorView({
           nextUrls.push(res.url);
         } catch (fileErr) {
           if (!firstFailure) {
-            firstFailure =
-              fileErr instanceof Error ? fileErr.message : `Failed to upload "${file.name}".`;
+            firstFailure = formatErrorMessage(fileErr, `Failed to upload "${file.name}".`);
           }
         }
       }
@@ -634,9 +766,49 @@ export function AiProductGeneratorView({
     }
   };
 
+  const handlePromoImageUpload = async (file: File | null) => {
+    if (!file || uploadingPromo) return;
+    setUploadingPromo(true);
+    setUploadError(null);
+    setError(null);
+    try {
+      const dataUrl = await prepareImageDataUrl(file);
+      const res = await apiRequest<{ url: string }>('/api/media/upload', {
+        method: 'POST',
+        body: { dataUrl },
+      });
+      setBuyerPromotionImage(res.url);
+    } catch (err) {
+      const msg = formatErrorMessage(err, `Failed to upload "${file.name}".`);
+      setUploadError(msg);
+      setError(msg);
+    } finally {
+      setUploadingPromo(false);
+    }
+  };
+
+  const toggleDangerousGoods = (flag: DangerousGoodsFlag | 'None') => {
+    if (flag === 'None') {
+      setDangerousGoods('None');
+      return;
+    }
+    const current = new Set(parseDangerousGoodsFlags(dangerousGoods));
+    if (current.has(flag)) {
+      current.delete(flag);
+    } else {
+      current.add(flag);
+    }
+    const ordered = DANGEROUS_GOODS_FLAGS.filter((f) => current.has(f));
+    setDangerousGoods(ordered.length > 0 ? ordered.join(',') : 'None');
+  };
+
   const handleRemoveImage = (index: number) => {
+    const removedUrl = imageUrls[index];
     setImageUrls((prev) => prev.filter((_, i) => i !== index));
     setImageAltTexts((prev) => prev.filter((_, i) => i !== index));
+    if (removedUrl && buyerPromotionImage === removedUrl) {
+      setBuyerPromotionImage('');
+    }
     setPreviewImageIdx(0);
   };
 
@@ -718,9 +890,187 @@ export function AiProductGeneratorView({
       setAdaptedBulletsText((res.marketplaceAdaptation.adaptedBullets || []).join('\n'));
       setAdaptedTagsText((res.marketplaceAdaptation.adaptedTags || []).join(', '));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to adapt listing for selected store.');
+      setError(formatErrorMessage(err, 'Failed to adapt listing for selected store.'));
     } finally {
       setAdapting(false);
+    }
+  };
+
+  const handleRefineOrResearch = async (mode: 'research' | 'refine') => {
+    if (!user || refining || analyzing || saving) return;
+    const effectiveTitle = title.trim() || productTitleHint.trim();
+    if (!effectiveTitle && !seoDescription.trim() && imageUrls.length === 0) {
+      setRefineError(
+        'Upload a product image or enter a title/description before searching the web or refining suggestions.'
+      );
+      return;
+    }
+
+    const submittedAnswers: Record<string, string> = {};
+    for (const [field, val] of Object.entries(missingAnswers)) {
+      const k = field.trim();
+      const v = val.trim();
+      if (k && v) {
+        submittedAnswers[k] = v;
+      }
+    }
+    const cleanNote = additionalSuggestion.trim();
+
+    if (mode === 'refine' && Object.keys(submittedAnswers).length === 0 && !cleanNote) {
+      setRefineError('Enter an answer to at least one question or write a suggestion first.');
+      return;
+    }
+
+    setRefining(mode);
+    setRefineError(null);
+    setError(null);
+    setRefineSummary('');
+    setRefinedPreview([]);
+    setResolvedFromWeb([]);
+
+    try {
+      const res = await apiRequest<AiRefineSuggestionsResult>('/api/ai/refine-suggestions', {
+        method: 'POST',
+        body: {
+          mode,
+          storeId: selectedStore?.id || undefined,
+          language: effectiveLanguage,
+          imageRefs: imageUrls.slice(0, 2),
+          draft: {
+            title: effectiveTitle,
+            urduName: urduName.trim() || undefined,
+            brand: brandHint.trim() || undefined,
+            sku: sku.trim() || undefined,
+            condition: condition.trim() || undefined,
+            seoDescription: seoDescription.trim(),
+            keyFeatures: keyFeaturesText
+              .split('\n')
+              .map((s) => s.trim())
+              .filter(Boolean),
+            highlights: highlightsText
+              .split('\n')
+              .map((s) => s.trim())
+              .filter(Boolean),
+            searchKeywords: keywordsText
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean),
+            packageWeight: weight !== '' && Number(weight) > 0 ? Number(weight) : undefined,
+            packageLength: length !== '' && Number(length) > 0 ? Number(length) : undefined,
+            packageWidth: width !== '' && Number(width) > 0 ? Number(width) : undefined,
+            packageHeight: height !== '' && Number(height) > 0 ? Number(height) : undefined,
+            productVolume: productVolume.trim() || undefined,
+            dangerousGoods: normalizeDangerousGoods(dangerousGoods),
+            specifications: specs
+              .filter((s) => s.key.trim() && s.value.trim())
+              .map((s) => ({ key: s.key.trim(), value: s.value.trim(), source: s.source })),
+          },
+          missingQuestions: missingQuestions.map((q) => ({
+            field: q.field,
+            question: q.question,
+            reason: q.reason,
+          })),
+          userAnswers: submittedAnswers,
+          additionalSuggestion: cleanNote || undefined,
+        },
+      });
+
+      if (res.title?.trim()) {
+        setTitle(res.title.trim());
+        setProductTitleHint(res.title.trim());
+      }
+      if (res.urduName?.trim()) setUrduName(res.urduName.trim());
+      if (res.brand?.trim()) setBrandHint(res.brand.trim());
+      if (res.condition?.trim()) setCondition(res.condition.trim());
+      if (res.seoDescription?.trim()) setSeoDescription(res.seoDescription.trim());
+      if (Array.isArray(res.keyFeatures) && res.keyFeatures.length > 0) {
+        setKeyFeaturesText(res.keyFeatures.join('\n'));
+      }
+      if (Array.isArray(res.highlights) && res.highlights.length > 0) {
+        setHighlightsText(res.highlights.join('\n'));
+      }
+      if (Array.isArray(res.searchKeywords) && res.searchKeywords.length > 0) {
+        setKeywordsText(res.searchKeywords.join(', '));
+      }
+      if (res.packageWeight && res.packageWeight > 0) setWeight(String(res.packageWeight));
+      if (res.packageLength && res.packageLength > 0) setLength(String(res.packageLength));
+      if (res.packageWidth && res.packageWidth > 0) setWidth(String(res.packageWidth));
+      if (res.packageHeight && res.packageHeight > 0) setHeight(String(res.packageHeight));
+      if (res.productVolume?.trim()) setProductVolume(res.productVolume.trim());
+      if (res.dangerousGoods?.trim()) {
+        setDangerousGoods(normalizeDangerousGoods(res.dangerousGoods));
+      }
+      if (Array.isArray(res.specifications)) {
+        setSpecs(res.specifications);
+      }
+      if (Array.isArray(res.imageAltTexts) && res.imageAltTexts.length > 0 && imageUrls.length > 0) {
+        setImageAltTexts((prev) =>
+          imageUrls.map((_, idx) => res.imageAltTexts?.[idx]?.trim() || prev[idx] || '')
+        );
+      }
+      if (res.marketplaceAdaptation) {
+        setMarketplaceAdaptation(res.marketplaceAdaptation);
+        setAdaptedBulletsText((res.marketplaceAdaptation.adaptedBullets || []).join('\n'));
+        setAdaptedTagsText((res.marketplaceAdaptation.adaptedTags || []).join(', '));
+      }
+      if (Array.isArray(res.webSources) && res.webSources.length > 0) {
+        setWebSources((prev) => {
+          const seen = new Set(prev.map((s) => s.url));
+          const merged = [...prev];
+          for (const src of res.webSources) {
+            if (src?.url && /^https?:\/\//i.test(src.url) && !seen.has(src.url)) {
+              seen.add(src.url);
+              merged.push(src);
+            }
+          }
+          return merged.slice(0, 12);
+        });
+      }
+      if (res.modelUsed) setModelUsed(res.modelUsed);
+
+      // Keep suggestedCategory untouched — Daraz category is chosen inside Listing Workflow.
+      const remaining = Array.isArray(res.remainingQuestions) ? res.remainingQuestions : [];
+      setMissingQuestions(remaining);
+      setMissingAnswers((prev) => {
+        const next: Record<string, string> = {};
+        const submittedKeys = new Set(Object.keys(submittedAnswers).map((k) => k.toLowerCase()));
+        for (const q of remaining) {
+          const key = q.field.trim();
+          if (!submittedKeys.has(key.toLowerCase()) && prev[q.field]) {
+            next[q.field] = prev[q.field];
+          }
+        }
+        return next;
+      });
+      if (mode === 'refine') {
+        setAdditionalSuggestion('');
+      }
+
+      setRefineSummary(res.summary || 'Listing updated with SEO-friendly details.');
+      setRefinedPreview(Array.isArray(res.refinedAnswers) ? res.refinedAnswers : []);
+      setResolvedFromWeb(Array.isArray(res.resolvedFromWeb) ? res.resolvedFromWeb : []);
+
+      void safeLogActivity(user.uid, {
+        action:
+          mode === 'research'
+            ? 'Researched Missing Product Details Online'
+            : 'Refined Seller Suggestions for SEO',
+        entityType: 'ai',
+        entityName: res.title || effectiveTitle || 'Product Draft',
+        status: 'info',
+        details: res.summary || 'Updated listing draft with AI.',
+      });
+    } catch (err) {
+      setRefineError(
+        formatErrorMessage(
+          err,
+          mode === 'research'
+            ? 'Failed to search the web for missing product details.'
+            : 'Failed to refine your suggestions into SEO-friendly copy.'
+        )
+      );
+    } finally {
+      setRefining(null);
     }
   };
 
@@ -744,18 +1094,20 @@ export function AiProductGeneratorView({
   };
 
   const persistProduct = async (): Promise<string | null> => {
-    if (!user || saving) return null;
+    if (saving) return null;
+    if (!user) {
+      setError('You must be signed in to save products to your catalog.');
+      return null;
+    }
 
     const finalTitle = (title.trim() || productTitleHint.trim()).slice(0, 200);
     if (!finalTitle) {
       setError('Enter a product title before saving to your catalog.');
-      return null;
-    }
-
-    if (!confirmedAccurate) {
-      setError(
-        'Please confirm that specifications, materials, and missing-information fields are accurate before saving.'
-      );
+      setRightTab('editor');
+      setTimeout(() => {
+        titleInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        titleInputRef.current?.focus();
+      }, 0);
       return null;
     }
 
@@ -776,10 +1128,28 @@ export function AiProductGeneratorView({
       if (cost !== '' && !Number.isNaN(Number(cost)) && Number(cost) >= 0) {
         attributes.Cost = Number(cost);
       }
+      const parsedSpecialPrice =
+        specialPrice !== '' && Number.isFinite(Number(specialPrice)) && Number(specialPrice) > 0
+          ? Number(specialPrice)
+          : 0;
+      const cleanUrduName = urduName.trim().slice(0, 250);
+      const cleanPromoImg = buyerPromotionImage.trim().slice(0, 500);
+      const cleanVideoUrl = videoUrl.trim().slice(0, 500);
+      const cleanVolume = productVolume.trim().slice(0, 120);
+      const cleanDangerous = normalizeDangerousGoods(dangerousGoods);
+
+      if (cleanUrduName) attributes.urduName = cleanUrduName;
+      if (cleanPromoImg) attributes.buyerPromotionImage = cleanPromoImg;
+      if (cleanVideoUrl) attributes.videoUrl = cleanVideoUrl;
+      if (parsedSpecialPrice > 0) attributes.specialPrice = parsedSpecialPrice;
+      if (cleanVolume) attributes.productVolume = cleanVolume;
+      attributes.dangerousGoods = cleanDangerous;
+
       for (const q of missingQuestions) {
+        const cleanKey = (q.field || '').trim();
         const ans = missingAnswers[q.field]?.trim();
-        if (ans) {
-          attributes[q.field] = ans;
+        if (cleanKey && ans) {
+          attributes[cleanKey] = ans;
         }
       }
 
@@ -803,59 +1173,68 @@ export function AiProductGeneratorView({
       const finalSku = sku.trim() || generateAutoSku();
       if (!sku.trim()) setSku(finalSku);
 
-       const adaptedPayload: MarketplaceContentAdaptation | undefined = marketplaceAdaptation
-          ? {
-              ...marketplaceAdaptation,
-              storeId: selectedStore?.id || marketplaceAdaptation.storeId || '',
-              storeName: selectedStore?.displayName || marketplaceAdaptation.storeName || '',
-              marketplaceType:
-                selectedStore?.marketplaceType || marketplaceAdaptation.marketplaceType || 'universal',
-              language: effectiveLanguage,
-              adaptedTitle: marketplaceAdaptation.adaptedTitle || finalTitle,
-              adaptedDescription: marketplaceAdaptation.adaptedDescription || seoDescription.trim(),
-              adaptedBullets: adaptedBulletsText
-                .split('\n')
-                .map((s) => s.trim())
-                .filter(Boolean),
-              adaptedTags: adaptedTagsText
-                .split(',')
-                .map((s) => s.trim())
-                .filter(Boolean),
-              formattingNotes: marketplaceAdaptation.formattingNotes || 'Marketplace adapted draft.',
-            }
-          : undefined;
+      const adaptedPayload: MarketplaceContentAdaptation | undefined = marketplaceAdaptation
+        ? {
+            ...marketplaceAdaptation,
+            storeId: selectedStore?.id || marketplaceAdaptation.storeId || '',
+            storeName: selectedStore?.displayName || marketplaceAdaptation.storeName || '',
+            marketplaceType:
+              selectedStore?.marketplaceType || marketplaceAdaptation.marketplaceType || 'universal',
+            language: effectiveLanguage,
+            adaptedTitle: marketplaceAdaptation.adaptedTitle || finalTitle,
+            adaptedDescription: marketplaceAdaptation.adaptedDescription || seoDescription.trim(),
+            adaptedBullets: adaptedBulletsText
+              .split('\n')
+              .map((s) => s.trim())
+              .filter(Boolean),
+            adaptedTags: adaptedTagsText
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean),
+            formattingNotes: marketplaceAdaptation.formattingNotes || 'Marketplace adapted draft.',
+          }
+        : undefined;
 
+      const safeImages = imageUrls
+        .map((u) => u.trim())
+        .filter((u) => u.length > 0 && u.length <= 500)
+        .slice(0, 10);
+      const safeNum = (raw: string) => {
+        const n = Number(raw);
+        return Number.isFinite(n) && n > 0 ? n : 0;
+      };
+      const cleanCategory = suggestedCategory.trim();
       const productPayload: Omit<UniversalProduct, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'> = {
         name: finalTitle,
         description: seoDescription.trim() || rawSupplierInfo.trim(),
-        images: imageUrls.slice(0, 10),
+        images: safeImages,
         brand: brandHint.trim() || String(attributes.Brand || attributes.brand || ''),
         sku: finalSku.slice(0, 80),
-        price: Math.max(0, Number(price) || 0),
-        currency,
-        stockQuantity: Math.max(0, Math.floor(Number(stockQuantity) || 0)),
-        weight: Math.max(0, Number(weight) || 0),
+        price: safeNum(price),
+        currency: currency.trim() || 'PKR',
+        stockQuantity: Math.floor(safeNum(stockQuantity)),
+        weight: safeNum(weight),
         dimensions: {
-          length: Math.max(0, Number(length) || 0),
-          width: Math.max(0, Number(width) || 0),
-          height: Math.max(0, Number(height) || 0),
+          length: safeNum(length),
+          width: safeNum(width),
+          height: safeNum(height),
           unit: 'cm' as const,
         },
-        category: suggestedCategory.trim() || 'General Merchandise',
+        category: cleanCategory,
         attributes,
         variants: variants.slice(0, 30),
         aiMetadata: {
           keyFeatures,
           searchKeywords,
           highlights,
-          suggestedCategory: suggestedCategory.trim() || 'General Merchandise',
+          suggestedCategory: cleanCategory,
           missingInfoQuestions: missingQuestions.map((q) => ({
             field: q.field || '',
             question: q.question || '',
             reason: q.reason || '',
             confirmedAnswer: missingAnswers[q.field] || '',
           })),
-          missingInfoConfirmed: true,
+          missingInfoConfirmed: confirmedAccurate,
           generatedAt: new Date().toISOString(),
           language: effectiveLanguage,
           rawSupplierInfo: rawSupplierInfo.trim(),
@@ -864,6 +1243,14 @@ export function AiProductGeneratorView({
             imageRef: url,
             altText: (imageAltTexts[idx] || '').trim(),
           })),
+          ...(cleanUrduName ? { urduName: cleanUrduName } : {}),
+          ...(cleanPromoImg ? { buyerPromotionImage: cleanPromoImg } : {}),
+          ...(cleanVideoUrl ? { videoUrl: cleanVideoUrl } : {}),
+          ...(parsedSpecialPrice > 0 ? { specialPrice: parsedSpecialPrice } : {}),
+          ...(cleanVolume ? { productVolume: cleanVolume } : {}),
+          dangerousGoods: cleanDangerous,
+          ...(webSources.length > 0 ? { webSources: webSources.slice(0, 12) } : {}),
+          ...(modelUsed ? { modelUsed } : {}),
           ...(selectedStore?.id ? { targetStoreId: selectedStore.id } : {}),
           ...(adaptedPayload ? { marketplaceAdaptation: adaptedPayload } : {}),
         },
@@ -871,39 +1258,67 @@ export function AiProductGeneratorView({
       };
 
       let savedId = activeProductId;
-      if (savedId) {
-        await updateProductDocument(savedId, productPayload);
-        await logActivity(user.uid, {
-          action: 'Updated AI Product in Catalog',
-          entityType: 'product',
-          entityName: productPayload.name,
-          status: 'success',
-          details: `Updated SKU ${productPayload.sku} (${effectiveLanguage}).`,
-        });
-        setSavedNotice({
-          message: 'Saved changes to existing Universal Catalog product.',
-          productId: savedId,
-        });
-      } else {
-        savedId = await createProductDocument(user.uid, productPayload);
-        setActiveProductId(savedId);
-        onSelectEditingProduct?.(savedId);
-        await logActivity(user.uid, {
+      const existsInCatalog = Boolean(
+        savedId &&
+          (products.some((p) => p.id === savedId) || justCreatedIdRef.current === savedId)
+      );
+      if (savedId && !existsInCatalog) {
+        savedId = null;
+        setActiveProductId(null);
+      }
+
+      const saveAsNew = async (): Promise<string> => {
+        const newId = await createProductDocument(user.uid, productPayload);
+        justCreatedIdRef.current = newId;
+        lastSavedIdRef.current = newId;
+        setActiveProductId(newId);
+        onSelectEditingProduct?.(newId);
+        void safeLogActivity(user.uid, {
           action: 'Saved AI Product to Universal Catalog',
           entityType: 'product',
           entityName: productPayload.name,
           status: 'success',
-          details: `SKU ${productPayload.sku} saved (${effectiveLanguage}) with user-confirmed specifications.`,
+          details: `SKU ${productPayload.sku} saved (${effectiveLanguage}).`,
         });
         setSavedNotice({
-          message: 'Product saved to Universal Catalog and ready for marketplace listing.',
-          productId: savedId,
+          message: confirmedAccurate
+            ? 'Product saved to Universal Catalog and ready for marketplace listing.'
+            : 'Product saved to Universal Catalog. Review specs before publishing to a marketplace.',
+          productId: newId,
         });
+        return newId;
+      };
+
+      if (savedId) {
+        try {
+          await updateProductDocument(savedId, productPayload);
+          lastSavedIdRef.current = savedId;
+          void safeLogActivity(user.uid, {
+            action: 'Updated AI Product in Catalog',
+            entityType: 'product',
+            entityName: productPayload.name,
+            status: 'success',
+            details: `Updated SKU ${productPayload.sku} (${effectiveLanguage}).`,
+          });
+          setSavedNotice({
+            message: 'Saved changes to existing Universal Catalog product.',
+            productId: savedId,
+          });
+        } catch (updateErr) {
+          const msg = updateErr instanceof Error ? updateErr.message : String(updateErr ?? '');
+          if (/no document to update|not[- ]found/i.test(msg)) {
+            savedId = await saveAsNew();
+          } else {
+            throw updateErr;
+          }
+        }
+      } else {
+        savedId = await saveAsNew();
       }
 
       return savedId;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save product.');
+      setError(formatErrorMessage(err, 'Failed to save product.'));
       return null;
     } finally {
       setSaving(false);
@@ -919,6 +1334,7 @@ export function AiProductGeneratorView({
     const savedId = await persistProduct();
     if (savedId) {
       onOpenListingWorkflow(savedId);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   };
 
@@ -953,6 +1369,13 @@ export function AiProductGeneratorView({
       : null;
 
   const titleMaxLength = activeAdapterProfile?.titleMaxLength || 200;
+  const hasDraftContent = Boolean(
+    title.trim() || productTitleHint.trim() || seoDescription.trim() || imageUrls.length > 0
+  );
+  const hasPendingSuggestions =
+    Object.values(missingAnswers).some((v) => v.trim().length > 0) ||
+    additionalSuggestion.trim().length > 0;
+  const safeWebSources = webSources.filter((src) => /^https?:\/\//i.test((src?.url || '').trim()));
 
   return (
     <div className="space-y-6">
@@ -1117,18 +1540,29 @@ export function AiProductGeneratorView({
             </div>
           </div>
 
-          {/* Optional Brand, Condition, SKU, Pricing, Inventory */}
+          {/* Brand, Condition, SKU, Pricing, Inventory & Daraz Shipping Fields */}
           <div className="pt-3 border-t border-slate-100 space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Brand (Optional)
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Brand <span className="text-red-600">*</span>
+                  </label>
+                  {!brandHint.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => setBrandHint('No Brand')}
+                      className="text-[11px] text-blue-600 hover:underline cursor-pointer"
+                    >
+                      Use &quot;No Brand&quot;
+                    </button>
+                  )}
+                </div>
                 <input
                   type="text"
                   value={brandHint}
                   onChange={(e) => setBrandHint(e.target.value)}
-                  placeholder="Leave blank if unbranded"
+                  placeholder='Brand name or "No Brand"'
                   className="w-full px-3 py-1.5 text-sm border border-slate-200 rounded-lg"
                 />
               </div>
@@ -1153,7 +1587,7 @@ export function AiProductGeneratorView({
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  SKU (Optional)
+                  Seller SKU
                 </label>
                 <input
                   type="text"
@@ -1178,7 +1612,7 @@ export function AiProductGeneratorView({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Quantity (Optional)
+                  Stock <span className="text-red-600">*</span>
                 </label>
                 <input
                   type="number"
@@ -1191,7 +1625,7 @@ export function AiProductGeneratorView({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Price (Optional)
+                  Price <span className="text-red-600">*</span>
                 </label>
                 <input
                   type="number"
@@ -1200,6 +1634,20 @@ export function AiProductGeneratorView({
                   value={price}
                   onChange={(e) => setPrice(e.target.value)}
                   placeholder="0.00"
+                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Special Price (Optional)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={specialPrice}
+                  onChange={(e) => setSpecialPrice(e.target.value)}
+                  placeholder="Sale price"
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
                 />
               </div>
@@ -1219,23 +1667,50 @@ export function AiProductGeneratorView({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Weight kg (Optional)
+                  Package Weight (kg) <span className="text-red-600">*</span>
                 </label>
                 <input
                   type="number"
                   min="0"
-                  step="0.01"
+                  step="0.001"
                   value={weight}
                   onChange={(e) => setWeight(e.target.value)}
-                  placeholder="0.0"
+                  placeholder="e.g. 0.5"
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div className="col-span-2">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Product Volume (Optional)
+                  </label>
+                  {(() => {
+                    const computed = computePackageVolumeLabel(Number(length), Number(width), Number(height));
+                    if (!computed || productVolume.trim()) return null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setProductVolume(computed)}
+                        className="text-[11px] text-blue-600 hover:underline cursor-pointer"
+                      >
+                        Use {computed}
+                      </button>
+                    );
+                  })()}
+                </div>
+                <input
+                  type="text"
+                  value={productVolume}
+                  onChange={(e) => setProductVolume(e.target.value)}
+                  placeholder="e.g., 500 ml or 1200 cm³"
+                  className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
                 />
               </div>
             </div>
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Package Dimensions L × W × H cm (Optional)
+                Package Length × Width × Height (cm) <span className="text-red-600">*</span>
               </label>
               <div className="grid grid-cols-3 gap-2">
                 <input
@@ -1244,7 +1719,7 @@ export function AiProductGeneratorView({
                   step="0.1"
                   value={length}
                   onChange={(e) => setLength(e.target.value)}
-                  placeholder="Length"
+                  placeholder="Length (cm)"
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
                 />
                 <input
@@ -1253,7 +1728,7 @@ export function AiProductGeneratorView({
                   step="0.1"
                   value={width}
                   onChange={(e) => setWidth(e.target.value)}
-                  placeholder="Width"
+                  placeholder="Width (cm)"
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
                 />
                 <input
@@ -1262,10 +1737,67 @@ export function AiProductGeneratorView({
                   step="0.1"
                   value={height}
                   onChange={(e) => setHeight(e.target.value)}
-                  placeholder="Height"
+                  placeholder="Height (cm)"
                   className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
                 />
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                Dangerous Goods <span className="text-red-600">*</span>
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {(() => {
+                  const activeFlags = new Set(parseDangerousGoodsFlags(dangerousGoods));
+                  const isNone = activeFlags.size === 0;
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => toggleDangerousGoods('None')}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md border cursor-pointer transition-colors ${
+                          isNone
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        None
+                      </button>
+                      {DANGEROUS_GOODS_FLAGS.map((flag) => {
+                        const selected = activeFlags.has(flag);
+                        return (
+                          <button
+                            key={flag}
+                            type="button"
+                            onClick={() => toggleDangerousGoods(flag)}
+                            className={`px-2.5 py-1 text-xs font-medium rounded-md border cursor-pointer transition-colors ${
+                              selected
+                                ? 'bg-amber-600 text-white border-amber-600'
+                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            {DANGEROUS_GOODS_LABELS[flag]}
+                          </button>
+                        );
+                      })}
+                    </>
+                  );
+                })()}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Upload Video URL (Optional)
+              </label>
+              <input
+                type="url"
+                value={videoUrl}
+                onChange={(e) => setVideoUrl(e.target.value)}
+                placeholder="https://... (product demo video link)"
+                className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+              />
             </div>
           </div>
 
@@ -1275,7 +1807,7 @@ export function AiProductGeneratorView({
               <span className="text-xs font-medium text-slate-700">
                 Product Images ({imageUrls.length} / 6)
               </span>
-              <span className="text-xs text-slate-400">JPEG, PNG, WebP</span>
+              <span className="text-xs text-slate-400">JPEG / PNG (auto-convert)</span>
             </div>
 
             <label
@@ -1336,7 +1868,7 @@ export function AiProductGeneratorView({
               </div>
               {!uploading && !analyzing && imageUrls.length < 6 && (
                 <div className="mt-0.5 text-[11px] text-slate-400">
-                  Up to 8 MB each (larger images auto-compressed)
+                  JPEG/PNG, up to 3 MB (WebP &amp; large images auto-converted for Daraz)
                 </div>
               )}
             </label>
@@ -1406,6 +1938,76 @@ export function AiProductGeneratorView({
                 ))}
               </div>
             )}
+
+            {/* Buyer Promotion Image Picker */}
+            <div className="pt-2 border-t border-slate-100 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700">
+                  Buyer Promotion Image (Optional)
+                </span>
+                <div className="flex items-center gap-2">
+                  <label className="text-xs font-medium text-blue-600 hover:underline cursor-pointer">
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/gif,.jpg,.jpeg,.png,.webp,.gif"
+                      disabled={uploadingPromo}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] || null;
+                        e.target.value = '';
+                        void handlePromoImageUpload(file);
+                      }}
+                      className="sr-only"
+                    />
+                    {uploadingPromo ? 'Uploading...' : 'Upload Dedicated Image'}
+                  </label>
+                  {buyerPromotionImage && (
+                    <button
+                      type="button"
+                      onClick={() => setBuyerPromotionImage('')}
+                      className="text-xs text-slate-500 hover:text-red-600 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                {imageUrls.map((url, idx) => {
+                  const selected = buyerPromotionImage === url;
+                  return (
+                    <button
+                      key={`promo-${url}-${idx}`}
+                      type="button"
+                      onClick={() => setBuyerPromotionImage(selected ? '' : url)}
+                      title={`Select Image #${idx + 1} as Buyer Promotion Image`}
+                      className={`w-12 h-12 rounded-md border overflow-hidden shrink-0 cursor-pointer ${
+                        selected ? 'border-blue-600 ring-2 ring-blue-500/40' : 'border-slate-200'
+                      }`}
+                    >
+                      <SecureMediaImage
+                        src={url}
+                        alt={`Promo option ${idx + 1}`}
+                        className="w-full h-full object-cover"
+                      />
+                    </button>
+                  );
+                })}
+                {buyerPromotionImage && !imageUrls.includes(buyerPromotionImage) && (
+                  <div className="w-12 h-12 rounded-md border border-blue-600 ring-2 ring-blue-500/40 overflow-hidden shrink-0">
+                    <SecureMediaImage
+                      src={buyerPromotionImage}
+                      alt="Dedicated buyer promotion image"
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                )}
+                {imageUrls.length === 0 && !buyerPromotionImage && (
+                  <span className="text-[11px] text-slate-400">
+                    Upload product images above to choose one, or upload a separate promotional photo.
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Language & Connected Store Selection */}
@@ -1528,6 +2130,13 @@ export function AiProductGeneratorView({
                 </span>
               </button>
             )}
+
+            {error && (
+              <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+            )}
           </div>
         </section>
 
@@ -1582,32 +2191,53 @@ export function AiProductGeneratorView({
             </div>
           </div>
 
-          <form onSubmit={(e) => void handleSaveSubmit(e)} className="space-y-5">
+          <form onSubmit={(e) => void handleSaveSubmit(e)} noValidate className="space-y-5">
             {rightTab === 'editor' ? (
               <>
-                {/* Missing Info Confirmation Panel */}
-                {missingQuestions.length > 0 && (
+                {/* Missing Info Research & SEO Suggestion Panel */}
+                {missingQuestions.length > 0 ? (
                   <div className="p-4 bg-amber-50 border border-amber-200 rounded-lg space-y-3">
-                    <div className="flex items-start gap-2">
-                      <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                      <div>
-                        <h3 className="text-xs font-semibold text-amber-900">
-                          Missing or Unverified Information ({missingQuestions.length})
-                        </h3>
-                        <p className="text-xs text-amber-800 mt-0.5">
-                          AI did not assume or invent unverified specs. Confirm any known details
-                          below or leave blank if not applicable:
-                        </p>
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                        <div>
+                          <h3 className="text-xs font-semibold text-amber-900">
+                            Missing or Unverified Information ({missingQuestions.length})
+                          </h3>
+                          <p className="text-xs text-amber-800 mt-0.5">
+                            AI searches the web first and only asks unresolved details below. Search
+                            online again or enter your answer (English or Roman Urdu) and AI will
+                            rewrite it into SEO-friendly listing copy.
+                          </p>
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRefineOrResearch('research')}
+                        disabled={refining !== null || analyzing || saving}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-950 bg-white border border-amber-300 hover:bg-amber-100/70 disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {refining === 'research' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Search className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {refining === 'research' ? 'Searching Web...' : 'Search Web First'}
+                        </span>
+                      </button>
                     </div>
+
                     <div className="space-y-2.5">
-                      {missingQuestions.map((q) => (
+                      {missingQuestions.map((q, idx) => (
                         <div
-                          key={q.field}
+                          key={`${q.field}-${idx}`}
                           className="bg-white border border-amber-200/80 rounded-lg p-3"
                         >
                           <div className="text-xs font-medium text-slate-900">{q.question}</div>
-                          <div className="text-xs text-slate-500 mt-0.5">{q.reason}</div>
+                          {q.reason && (
+                            <div className="text-xs text-slate-500 mt-0.5">{q.reason}</div>
+                          )}
                           <input
                             type="text"
                             value={missingAnswers[q.field] || ''}
@@ -1617,22 +2247,171 @@ export function AiProductGeneratorView({
                                 [q.field]: e.target.value,
                               }))
                             }
-                            placeholder={`Confirmed ${q.field} (leave blank if unknown)`}
+                            placeholder={`Your ${q.field} (English or Roman Urdu — AI makes it SEO-friendly)`}
                             className="mt-2 w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
                           />
                         </div>
                       ))}
                     </div>
+
+                    <div className="bg-white border border-amber-200/80 rounded-lg p-3 space-y-2">
+                      <label className="block text-xs font-medium text-slate-800">
+                        Extra Suggestion / Note for AI (Optional)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={additionalSuggestion}
+                        onChange={(e) => setAdditionalSuggestion(e.target.value)}
+                        placeholder="e.g., waterproof hai, 12 month warranty, box mein USB-C cable shamil hai..."
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-md"
+                      />
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => void handleRefineOrResearch('refine')}
+                          disabled={refining !== null || analyzing || saving || !hasPendingSuggestions}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg cursor-pointer"
+                        >
+                          {refining === 'refine' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Sparkles className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {refining === 'refine'
+                              ? 'Making SEO-Friendly...'
+                              : 'Apply & Make SEO-Friendly'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : hasDraftContent ? (
+                  <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-semibold text-slate-900">
+                          Add Suggestion &amp; Optimize for SEO
+                        </h3>
+                        <p className="text-xs text-slate-500">
+                          Give any extra detail (English or Roman Urdu) — AI will search the web if
+                          needed and turn it into SEO-friendly copy.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRefineOrResearch('research')}
+                        disabled={refining !== null || analyzing || saving}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-60 rounded-lg whitespace-nowrap cursor-pointer"
+                      >
+                        {refining === 'research' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Search className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {refining === 'research' ? 'Searching Web...' : 'Search Web & Enrich'}
+                        </span>
+                      </button>
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={additionalSuggestion}
+                        onChange={(e) => setAdditionalSuggestion(e.target.value)}
+                        placeholder="e.g., pure leather, weight 500g, 1 year warranty, fast charging..."
+                        className="flex-1 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleRefineOrResearch('refine')}
+                        disabled={
+                          refining !== null ||
+                          analyzing ||
+                          saving ||
+                          !additionalSuggestion.trim()
+                        }
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg whitespace-nowrap cursor-pointer"
+                      >
+                        {refining === 'refine' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {refining === 'refine' ? 'Optimizing...' : 'Apply & Make SEO-Friendly'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {refineError && (
+                  <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{refineError}</span>
                   </div>
                 )}
 
-                {/* Universal Title & Category */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                {(refineSummary || resolvedFromWeb.length > 0 || refinedPreview.length > 0) && (
+                  <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                        <span className="font-medium">
+                          {refineSummary || 'Updated listing with SEO-friendly details.'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRefineSummary('');
+                          setRefinedPreview([]);
+                          setResolvedFromWeb([]);
+                        }}
+                        className="text-emerald-700 hover:underline shrink-0 cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    {resolvedFromWeb.length > 0 && (
+                      <ul className="pl-6 list-disc space-y-0.5 text-emerald-800">
+                        {resolvedFromWeb.map((item, i) => (
+                          <li key={`${item.field}-${i}`}>
+                            <strong>{item.field}:</strong> {item.value}{' '}
+                            {item.sourceNote && (
+                              <span className="text-emerald-700">({item.sourceNote})</span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {refinedPreview.length > 0 && (
+                      <ul className="pl-6 list-disc space-y-0.5 text-emerald-800">
+                        {refinedPreview.map((item, i) => (
+                          <li key={`${item.field}-${i}`}>
+                            <strong>{item.field}:</strong>{' '}
+                            {item.originalAnswer && (
+                              <span className="line-through text-emerald-700/80 mr-1">
+                                {item.originalAnswer}
+                              </span>
+                            )}
+                            <span>{item.seoValue}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                {/* Universal Title, Urdu Name & Optional Catalog Category */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="sm:col-span-2">
                     <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Universal SEO Product Title <span className="text-red-600">*</span>
+                      Product Name / Universal SEO Title <span className="text-red-600">*</span>
                     </label>
                     <input
+                      ref={titleInputRef}
                       type="text"
                       value={title}
                       onChange={(e) => setTitle(e.target.value)}
@@ -1642,15 +2421,31 @@ export function AiProductGeneratorView({
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Suggested Category
+                      Urdu Product Name (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      dir="rtl"
+                      value={urduName}
+                      onChange={(e) => setUrduName(e.target.value)}
+                      placeholder="اردو میں پروڈکٹ کا نام"
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Catalog Category (Optional)
                     </label>
                     <input
                       type="text"
                       value={suggestedCategory}
                       onChange={(e) => setSuggestedCategory(e.target.value)}
-                      placeholder="e.g., Electronics > Audio"
+                      placeholder="Leave blank — set in Listing Workflow"
                       className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                     />
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Leave blank — AI selects the exact Daraz category from Daraz&apos;s dropdown inside Listing Workflow.
+                    </p>
                   </div>
                 </div>
 
@@ -1724,6 +2519,36 @@ export function AiProductGeneratorView({
                   </div>
                 </div>
 
+                {/* Web Research Sources (Google Search Grounding Citations) */}
+                {safeWebSources.length > 0 && (
+                  <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-slate-800 flex items-center gap-1.5">
+                        <Globe className="w-3.5 h-3.5 text-blue-600" />
+                        <span>Web Research Sources ({safeWebSources.length})</span>
+                      </span>
+                      {modelUsed && (
+                        <span className="font-mono text-[11px] text-slate-500">{modelUsed}</span>
+                      )}
+                    </div>
+                    <ul className="space-y-1 text-xs">
+                      {safeWebSources.map((src) => (
+                        <li key={src.url} className="truncate">
+                          <a
+                            href={src.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-blue-600 hover:underline max-w-full"
+                          >
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                            <span className="truncate">{src.title || src.url}</span>
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
                 {/* Editable Product Specifications */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
@@ -1779,7 +2604,11 @@ export function AiProductGeneratorView({
                             className="col-span-5 px-2 py-1 border border-slate-200 rounded"
                           />
                           <span className="col-span-2 text-slate-400 truncate text-right">
-                            {spec.source === 'visual' ? 'Observed' : 'User'}
+                            {spec.source === 'web_search'
+                              ? 'Web Search'
+                              : spec.source === 'visual'
+                                ? 'Observed'
+                                : 'User'}
                           </span>
                           <button
                             type="button"
@@ -2006,7 +2835,7 @@ export function AiProductGeneratorView({
                       </strong>
                     </span>
                     <span className="font-mono tabular-nums">
-                      {effectiveLanguage} · {suggestedCategory || 'Uncategorized'}
+                      {effectiveLanguage} · {suggestedCategory || 'Category set in Listing Workflow'}
                     </span>
                   </div>
 
@@ -2177,7 +3006,13 @@ export function AiProductGeneratorView({
 
             {/* Confirmation, Catalog Status & Save Bar */}
             <div className="pt-4 border-t border-slate-200 space-y-3">
-              <label className="flex items-start gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+              <label
+                className={`flex items-start gap-2.5 p-3 border rounded-lg cursor-pointer transition-colors ${
+                  confirmedAccurate
+                    ? 'bg-emerald-50/60 border-emerald-200'
+                    : 'bg-slate-50 border-slate-200'
+                }`}
+              >
                 <input
                   type="checkbox"
                   checked={confirmedAccurate}
@@ -2185,11 +3020,47 @@ export function AiProductGeneratorView({
                   className="mt-0.5 rounded border-slate-300"
                 />
                 <span className="text-xs text-slate-700 leading-relaxed">
-                  I confirm all product specifications, materials, image alt text, and claims above
-                  are accurate. Saving writes only to my catalog and does not auto-publish to any
+                  Mark specifications, materials, image alt text, and claims above as verified.
+                  Saving writes only to your private catalog and never auto-publishes to any
                   marketplace.
                 </span>
               </label>
+
+              {error && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              {savedNotice && savedNotice.productId && (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>{savedNotice.message}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onOpenListingWorkflow(savedNotice.productId)}
+                    className="inline-flex items-center gap-1 font-semibold underline cursor-pointer"
+                  >
+                    <span>Open in Listing Workflow</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {hasPendingSuggestions ? (
+                <p className="text-xs text-amber-800">
+                  Tip: You have un-applied suggestion text above — click &ldquo;Apply &amp; Make
+                  SEO-Friendly&rdquo; to weave it into your SEO listing, or save as-is.
+                </p>
+              ) : !confirmedAccurate ? (
+                <p className="text-xs text-slate-500">
+                  You can save directly without ticking the box above and finish verifying fields in
+                  Listing Workflow before publishing.
+                </p>
+              ) : null}
 
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-center gap-2 text-xs">
@@ -2207,8 +3078,8 @@ export function AiProductGeneratorView({
                 <div className="flex flex-wrap items-center justify-end gap-2.5">
                   <button
                     type="submit"
-                    disabled={saving || !confirmedAccurate}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+                    disabled={saving || refining !== null}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer"
                   >
                     <Save className="w-3.5 h-3.5" />
                     <span>
@@ -2223,10 +3094,10 @@ export function AiProductGeneratorView({
                   <button
                     type="button"
                     onClick={() => void handleSaveAndOpenWorkflow()}
-                    disabled={saving || !confirmedAccurate}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+                    disabled={saving || refining !== null}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer"
                   >
-                    <span>Save & Open in Listing Workflow</span>
+                    <span>{saving ? 'Saving...' : 'Save & Open in Listing Workflow'}</span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 </div>

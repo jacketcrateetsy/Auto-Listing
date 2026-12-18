@@ -21,7 +21,10 @@ import {
   validateAnalyzeProductBody,
   validateBulkEnrichBody,
   validateCredentialUpdateBody,
+  validateFillListingFieldsBody,
   validatePublishFields,
+  validateRefineSuggestionsBody,
+  validateSelectCategoryBody,
 } from './server/services/aiValidation.ts';
 import {
   deleteStoreCredentials,
@@ -49,6 +52,9 @@ import {
   adaptListingForMarketplaceWithGemini,
   analyzeProductImagesWithGemini,
   enrichBulkProductTextWithGemini,
+  fillMarketplaceListingFieldsWithGemini,
+  refineUserSuggestionsWithGemini,
+  selectBestMarketplaceCategoryWithGemini,
   type TargetMarketplacePromptContext,
 } from './server/services/geminiService.ts';
 import {
@@ -87,6 +93,9 @@ export interface ApiAppDependencies {
   analyzeProduct?: typeof analyzeProductImagesWithGemini;
   adaptListing?: typeof adaptListingForMarketplaceWithGemini;
   enrichBulkItem?: typeof enrichBulkProductTextWithGemini;
+  selectCategory?: typeof selectBestMarketplaceCategoryWithGemini;
+  fillListingFields?: typeof fillMarketplaceListingFieldsWithGemini;
+  refineSuggestions?: typeof refineUserSuggestionsWithGemini;
   bulkTotalBudgetMs?: number;
   darazCallbackUrl?: string;
   darazOAuthStore?: DarazOAuthStateStore;
@@ -114,6 +123,9 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
   const analyzeProduct = deps.analyzeProduct ?? analyzeProductImagesWithGemini;
   const adaptListing = deps.adaptListing ?? adaptListingForMarketplaceWithGemini;
   const enrichBulkItem = deps.enrichBulkItem ?? enrichBulkProductTextWithGemini;
+  const selectCategory = deps.selectCategory ?? selectBestMarketplaceCategoryWithGemini;
+  const fillListingFields = deps.fillListingFields ?? fillMarketplaceListingFieldsWithGemini;
+  const refineSuggestions = deps.refineSuggestions ?? refineUserSuggestionsWithGemini;
   const bulkTotalBudgetMs = deps.bulkTotalBudgetMs ?? BULK_TOTAL_BUDGET_MS;
   const darazOAuthStore = deps.darazOAuthStore ?? getDefaultDarazOAuthStateStore();
   const exchangeDarazCode =
@@ -983,6 +995,104 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
       res.json({ marketplaceAdaptation });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Marketplace adaptation failed.';
+      res.status(mapErrorStatus(message, 500)).json({ error: message });
+    }
+  });
+
+  app.post('/api/ai/select-category', authMiddleware, adaptLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const validated = validateSelectCategoryBody(req.body, uid);
+      if (!validated.ok) {
+        res.status(validated.status).json({ error: validated.error });
+        return;
+      }
+
+      const resolved = await resolveTargetMarketplaceContext(
+        uid,
+        req.user!.idToken,
+        validated.value.storeId
+      );
+
+      const result = await selectCategory({
+        uid,
+        productTitle: validated.value.productTitle,
+        description: validated.value.description,
+        brand: validated.value.brand,
+        imageRefs: validated.value.imageRefs,
+        candidates: validated.value.candidates,
+        marketplaceLabel: resolved?.label || 'Daraz Pakistan',
+      });
+
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'AI category selection failed.';
+      res.status(mapErrorStatus(message, 500)).json({ error: message });
+    }
+  });
+
+  app.post('/api/ai/fill-listing-fields', authMiddleware, analyzeLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const validated = validateFillListingFieldsBody(req.body, uid);
+      if (!validated.ok) {
+        res.status(validated.status).json({ error: validated.error });
+        return;
+      }
+
+      const resolved = await resolveTargetMarketplaceContext(
+        uid,
+        req.user!.idToken,
+        validated.value.storeId
+      );
+
+      const result = await fillListingFields({
+        uid,
+        product: validated.value.product,
+        imageRefs: validated.value.imageRefs,
+        categoryName: validated.value.categoryName,
+        attributes: validated.value.attributes,
+        marketplaceLabel: resolved?.label || 'Daraz Pakistan',
+        existingValues: validated.value.existingValues,
+      });
+
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'AI listing field fill failed.';
+      res.status(mapErrorStatus(message, 500)).json({ error: message });
+    }
+  });
+
+  app.post('/api/ai/refine-suggestions', authMiddleware, analyzeLimiter, async (req: AuthenticatedRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const validated = validateRefineSuggestionsBody(req.body, uid);
+      if (!validated.ok) {
+        res.status(validated.status).json({ error: validated.error });
+        return;
+      }
+
+      const targetMarketplace = await resolveTargetMarketplaceContext(
+        uid,
+        req.user!.idToken,
+        validated.value.storeId
+      );
+
+      const result = await refineSuggestions({
+        uid,
+        mode: validated.value.mode,
+        language: validated.value.language,
+        imageRefs: validated.value.imageRefs,
+        targetMarketplace,
+        draft: validated.value.draft,
+        missingQuestions: validated.value.missingQuestions,
+        userAnswers: validated.value.userAnswers,
+        additionalSuggestion: validated.value.additionalSuggestion,
+      });
+
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'AI suggestion refinement failed.';
       res.status(mapErrorStatus(message, 500)).json({ error: message });
     }
   });
