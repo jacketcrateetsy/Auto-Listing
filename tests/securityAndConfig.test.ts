@@ -821,6 +821,10 @@ describe('Frontend API base URL resolution and Gemini JSON parsing', () => {
         missingInfoConfirmed: true,
         buyerPromotionImage: '/api/media/u1/promo.jpg',
       },
+      weight: 0.5,
+      dimensions: { length: 10, width: 10, height: 10, unit: 'cm' },
+      variants: [],
+      status: 'active',
       createdAt: '',
       updatedAt: '',
     });
@@ -848,6 +852,10 @@ describe('Frontend API base URL resolution and Gemini JSON parsing', () => {
         missingInfoConfirmed: true,
         buyerPromotionImage: '',
       },
+      weight: 0.5,
+      dimensions: { length: 10, width: 10, height: 10, unit: 'cm' },
+      variants: [],
+      status: 'active',
       createdAt: '',
       updatedAt: '',
     });
