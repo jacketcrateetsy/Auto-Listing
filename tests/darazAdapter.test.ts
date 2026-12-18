@@ -879,4 +879,37 @@ describe('DarazAdapter live and demo operations (mocked network)', () => {
     assert.equal(a.categories[0]?.id, '801');
     assert.equal(b.categories[0]?.id, '802');
   });
+
+  it('skips img/image input_type attributes and retries fetchAttributes without access_token on token error', async () => {
+    const seenTokens: Array<string | null> = [];
+    mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+      const parsed = new URL(String(input));
+      seenTokens.push(parsed.searchParams.get('access_token'));
+      if (parsed.searchParams.get('access_token')) {
+        return jsonResponse({ code: 'IllegalAccessToken', message: 'Expired access token.' });
+      }
+      return jsonResponse({
+        code: '0',
+        data: [
+          { name: 'promo_banner', label: 'Promo Banner', is_mandatory: 0, input_type: 'img' },
+          { name: 'size_chart', label: 'Size Chart', is_mandatory: 0, input_type: 'image' },
+          {
+            name: 'material',
+            label: 'Material',
+            is_mandatory: 1,
+            input_type: 'singleSelect',
+            options: [{ value: 'Cotton' }],
+          },
+        ],
+      });
+    });
+
+    const res = await adapter.fetchAttributes(makeCtx(), '901');
+    assert.equal(seenTokens.length, 2);
+    assert.ok(seenTokens[0]);
+    assert.equal(seenTokens[1], null);
+    assert.equal(res.attributes.length, 1);
+    assert.equal(res.attributes[0].name, 'material');
+    assert.deepEqual(res.attributes[0].options, ['Cotton']);
+  });
 });

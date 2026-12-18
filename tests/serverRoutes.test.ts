@@ -26,6 +26,7 @@ describe('Express API route security and contract tests', () => {
 
   let deleteMode: 'ok' | 'fail_500' | 'fail_403' = 'ok';
   let uploadShouldFail = false;
+  let lastUploadedImages: string[] = [];
   let createCalls = 0;
   let updateCalls = 0;
 
@@ -53,11 +54,12 @@ describe('Express API route security and contract tests', () => {
     refreshToken: async () => ({ ok: false, isDemoMock: false, message: 'nope' }),
     fetchCategories: async () => ({ isDemoMock: false, categories: [] }),
     fetchAttributes: async () => ({ isDemoMock: false, attributes: [] }),
-    uploadImages: async () => {
+    uploadImages: async (_ctx: unknown, images: string[]) => {
+      lastUploadedImages = images;
       if (uploadShouldFail) {
         return { ok: false, isDemoMock: false, uploadedUrls: [], error: 'Missing /image/upload permission' };
       }
-      return { ok: true, isDemoMock: false, uploadedUrls: ['https://static-01.daraz.pk/p/1.jpg'] };
+      return { ok: true, isDemoMock: false, uploadedUrls: images.map((_, i) => `https://static-01.daraz.pk/p/${i + 1}.jpg`) };
     },
     createProduct: async () => {
       createCalls += 1;
@@ -328,6 +330,27 @@ describe('Express API route security and contract tests', () => {
     assert.equal(updated.status, 200);
     assert.equal(updateCalls, 1);
     assert.equal(createCalls, 0);
+
+    // Owned dedicated buyerPromotionImage is prepended first for Daraz publish (deduplicated)
+    lastUploadedImages = [];
+    const withPromo = await fetch(`${baseUrl}/api/adapters/daraz/publish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...baseBody,
+        product: {
+          ...baseBody.product,
+          images: ['/api/media/user_a/a.png', '/api/media/user_a/b.png'],
+          attributes: { buyerPromotionImage: '/api/media/user_a/promo.jpg' },
+        },
+      }),
+    });
+    assert.equal(withPromo.status, 200);
+    assert.deepEqual(lastUploadedImages, [
+      '/api/media/user_a/promo.jpg',
+      '/api/media/user_a/a.png',
+      '/api/media/user_a/b.png',
+    ]);
   });
 
   it('validates /api/ai/bulk-enrich bounds, reports partial failure/budget skip, and enforces 429 rate limit', async () => {

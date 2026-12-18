@@ -23,10 +23,10 @@ export const GEMINI_PRIMARY_MODEL = 'gemini-4-hydrogen' as const;
 export const GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite' as const;
 export const GEMINI_MODEL_ORDER = [GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL] as const;
 
-const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 90_000;
-const MIN_RATE_LIMIT_COOLDOWN_MS = 30_000;
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60_000;
+const MIN_RATE_LIMIT_COOLDOWN_MS = 5_000;
 const MAX_RATE_LIMIT_COOLDOWN_MS = 300_000;
-const TRANSIENT_COOLDOWN_MS = 30_000;
+const TRANSIENT_COOLDOWN_MS = 20_000;
 
 const modelCooldownUntilMs = new Map<string, number>();
 
@@ -39,20 +39,64 @@ export function getGeminiModelCooldownRemainingMs(model: string, now = Date.now(
   return until > now ? until - now : 0;
 }
 
-export function parseGeminiRetryDelayMs(err: unknown): number {
+function clampRateLimitCooldownMs(ms: number): number {
+  if (!Number.isFinite(ms) || ms <= 0) return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+  return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, Math.ceil(ms)));
+}
+
+function readRetryAfterHeader(headers: unknown): string | null {
+  if (!headers || typeof headers !== 'object') return null;
+  if ('get' in headers && typeof (headers as { get: unknown }).get === 'function') {
+    const val = (headers as { get: (name: string) => unknown }).get('retry-after');
+    return typeof val === 'string' && val.trim() ? val.trim() : null;
+  }
+  const record = headers as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key.toLowerCase() === 'retry-after') {
+      const val = record[key];
+      if (typeof val === 'string' && val.trim()) return val.trim();
+      if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+    }
+  }
+  return null;
+}
+
+export function parseGeminiRetryDelayMs(err: unknown, now = Date.now()): number {
+  if (err && typeof err === 'object') {
+    const obj = err as { headers?: unknown; response?: { headers?: unknown } };
+    const headerVal = readRetryAfterHeader(obj.headers) ?? readRetryAfterHeader(obj.response?.headers);
+    if (headerVal) {
+      const asSeconds = Number(headerVal);
+      if (Number.isFinite(asSeconds) && asSeconds > 0) {
+        return clampRateLimitCooldownMs(asSeconds * 1000);
+      }
+      const asDate = Date.parse(headerVal);
+      if (Number.isFinite(asDate) && asDate > now) {
+        return clampRateLimitCooldownMs(asDate - now);
+      }
+    }
+  }
+
   const msg = err instanceof Error ? err.message : String(err ?? '');
   const retryInMatch = msg.match(/please retry in\s+([0-9]+(?:\.[0-9]+)?)\s*s/i);
   if (retryInMatch) {
-    const ms = Math.ceil(Number(retryInMatch[1]) * 1000);
+    const ms = Number(retryInMatch[1]) * 1000;
     if (Number.isFinite(ms) && ms > 0) {
-      return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, ms));
+      return clampRateLimitCooldownMs(ms);
     }
   }
   const delayMatch = msg.match(/"retryDelay"\s*:\s*"([0-9]+(?:\.[0-9]+)?)s"/i);
   if (delayMatch) {
-    const ms = Math.ceil(Number(delayMatch[1]) * 1000);
+    const ms = Number(delayMatch[1]) * 1000;
     if (Number.isFinite(ms) && ms > 0) {
-      return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, ms));
+      return clampRateLimitCooldownMs(ms);
+    }
+  }
+  const retryAfterJsonMatch = msg.match(/"retry_after"\s*:\s*([0-9]+(?:\.[0-9]+)?)/i);
+  if (retryAfterJsonMatch) {
+    const ms = Number(retryAfterJsonMatch[1]) * 1000;
+    if (Number.isFinite(ms) && ms > 0) {
+      return clampRateLimitCooldownMs(ms);
     }
   }
   return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
@@ -60,26 +104,32 @@ export function parseGeminiRetryDelayMs(err: unknown): number {
 
 export function markGeminiModelCooldown(
   model: string,
-  kind: 'rate_limit' | 'transient',
+  kind: 'rate_limit' | 'transient' | 'not_found',
   err?: unknown,
   now = Date.now()
 ): number {
   const durationMs =
-    kind === 'rate_limit' ? parseGeminiRetryDelayMs(err) : TRANSIENT_COOLDOWN_MS;
+    kind === 'rate_limit'
+      ? parseGeminiRetryDelayMs(err, now)
+      : kind === 'not_found'
+        ? DEFAULT_RATE_LIMIT_COOLDOWN_MS
+        : TRANSIENT_COOLDOWN_MS;
   modelCooldownUntilMs.set(model, now + durationMs);
   return durationMs;
 }
 
 /**
- * Orders models so `gemini-4-hydrogen` is always attempted first once any cooldown
- * window expires, while automatically routing straight to `gemini-3.5-flash-lite`
- * whenever `gemini-4-hydrogen` is temporarily rate-limited or unavailable.
+ * Orders models so `gemini-4-hydrogen` is always attempted first once its cooldown
+ * window expires, while automatically routing to `gemini-3.5-flash-lite` whenever
+ * `gemini-4-hydrogen` is cooling down — and symmetrically probing `gemini-4-hydrogen`
+ * immediately if `gemini-3.5-flash-lite` hits its limit.
  */
 export function getGeminiModelOrder(now = Date.now()): string[] {
   const ready: string[] = [];
-  const cooling: Array<{ model: string; until: number }> = [];
+  const cooling: Array<{ model: string; until: number; priority: number }> = [];
 
-  for (const model of GEMINI_MODEL_ORDER) {
+  for (let i = 0; i < GEMINI_MODEL_ORDER.length; i++) {
+    const model = GEMINI_MODEL_ORDER[i];
     const until = modelCooldownUntilMs.get(model) ?? 0;
     if (until <= now) {
       if (until > 0) {
@@ -87,11 +137,11 @@ export function getGeminiModelOrder(now = Date.now()): string[] {
       }
       ready.push(model);
     } else {
-      cooling.push({ model, until });
+      cooling.push({ model, until, priority: i });
     }
   }
 
-  cooling.sort((a, b) => a.until - b.until);
+  cooling.sort((a, b) => a.until - b.until || a.priority - b.priority);
   return [...ready, ...cooling.map((entry) => entry.model)];
 }
 
@@ -178,40 +228,66 @@ function getGeminiClient(): GoogleGenAI {
 
 function extractErrorStatus(err: unknown): number {
   if (typeof err !== 'object' || err === null) return 0;
-  if ('status' in err && typeof (err as { status: unknown }).status === 'number') {
-    return (err as { status: number }).status;
-  }
-  if ('code' in err && typeof (err as { code: unknown }).code === 'number') {
-    return (err as { code: number }).code;
+  const obj = err as {
+    status?: unknown;
+    code?: unknown;
+    statusCode?: unknown;
+    error?: { code?: unknown; status?: unknown };
+    response?: { status?: unknown };
+  };
+  for (const candidate of [obj.status, obj.code, obj.statusCode, obj.error?.code, obj.response?.status]) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
+      return candidate;
+    }
   }
   return 0;
 }
 
-function classifyGeminiError(err: unknown): 'rate_limit' | 'transient' | 'bad_request' | 'other' {
+type GeminiErrorKind = 'auth' | 'rate_limit' | 'transient' | 'not_found' | 'bad_request' | 'other';
+
+function classifyGeminiError(err: unknown): GeminiErrorKind {
   const status = extractErrorStatus(err);
   const lower = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
 
+  if (
+    status === 401 ||
+    status === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('permission_denied')
+  ) {
+    return 'auth';
+  }
   if (
     status === 429 ||
     lower.includes('resource_exhausted') ||
     lower.includes('quota') ||
     lower.includes('rate limit') ||
     lower.includes('rate-limit') ||
-    lower.includes('too many requests')
+    lower.includes('too many requests') ||
+    /\b429\b/.test(lower)
   ) {
     return 'rate_limit';
   }
   if (
+    status === 500 ||
+    status === 502 ||
     status === 503 ||
     status === 504 ||
-    status === 502 ||
     status === 408 ||
     lower.includes('timed out') ||
+    lower.includes('timeout') ||
     lower.includes('unavailable') ||
     lower.includes('overloaded') ||
-    lower.includes('deadline')
+    lower.includes('deadline') ||
+    lower.includes('internal error') ||
+    lower.includes('fetch failed') ||
+    lower.includes('econnreset')
   ) {
     return 'transient';
+  }
+  if (status === 404 || lower.includes('not_found') || lower.includes('is not found')) {
+    return 'not_found';
   }
   if (status === 400 || lower.includes('invalid_argument')) {
     return 'bad_request';
@@ -281,19 +357,27 @@ interface JsonInteractionOptions {
   schema: Record<string, unknown>;
   useGoogleSearch?: boolean;
   timeoutMs?: number;
+  totalBudgetMs?: number;
   thinkingLevel?: 'low' | 'medium';
+  logContext?: string;
+}
+
+interface InteractionMode {
+  includeSearch: boolean;
+  jsonMode: 'schema' | 'unconstrained' | 'prompt_only';
 }
 
 async function runSingleInteraction(
   ai: GoogleGenAI,
   model: string,
   opts: JsonInteractionOptions,
-  mode: { includeSearch: boolean; includeSchema: boolean }
+  mode: InteractionMode,
+  timeoutOverrideMs?: number
 ): Promise<{ text: string; webSources: AiWebSource[] }> {
-  const timeoutMs = opts.timeoutMs ?? 60_000;
+  const timeoutMs = timeoutOverrideMs ?? opts.timeoutMs ?? 60_000;
   let inputPayload: string | InteractionInputPart[] = opts.input;
 
-  if (!mode.includeSchema) {
+  if (mode.jsonMode !== 'schema') {
     const schemaHint =
       '\n\nIMPORTANT: Return ONLY a single valid JSON object (no markdown fences, no commentary) strictly matching this JSON schema:\n' +
       JSON.stringify(opts.schema);
@@ -319,11 +403,16 @@ async function runSingleInteraction(
     request.tools = [{ type: 'google_search' }];
   }
 
-  if (mode.includeSchema) {
+  if (mode.jsonMode === 'schema') {
     request.response_format = {
       type: 'text',
       mime_type: 'application/json',
       schema: opts.schema,
+    };
+  } else if (mode.jsonMode === 'unconstrained') {
+    request.response_format = {
+      type: 'text',
+      mime_type: 'application/json',
     };
   }
 
@@ -369,8 +458,12 @@ export async function executeWithGeminiFallback<T>(
 ): Promise<{ result: T; modelUsed: string }> {
   const models = getGeminiModelOrder(nowFn());
   let lastError: unknown;
+  let rateLimitedCount = 0;
+  let shortestCooldownMs = Number.POSITIVE_INFINITY;
 
-  for (const model of models) {
+  for (let idx = 0; idx < models.length; idx++) {
+    const model = models[idx];
+    const nextModel = models[idx + 1];
     try {
       const result = await runner(model);
       modelCooldownUntilMs.delete(model);
@@ -380,24 +473,48 @@ export async function executeWithGeminiFallback<T>(
       const kind = classifyGeminiError(err);
       const errMsg = err instanceof Error ? err.message : String(err);
 
-      if (kind === 'rate_limit') {
-        const cooldownMs = markGeminiModelCooldown(model, 'rate_limit', err, nowFn());
-        console.warn(
-          `Gemini model ${model} hit quota/rate limit; switching to fallback for ${Math.round(cooldownMs / 1000)}s.`
-        );
-        continue;
+      if (kind === 'auth') {
+        throw err instanceof Error ? err : new Error(errMsg);
       }
-      if (kind === 'transient') {
-        const cooldownMs = markGeminiModelCooldown(model, 'transient', err, nowFn());
+
+      if (kind === 'rate_limit') {
+        const now = nowFn();
+        const cooldownMs = markGeminiModelCooldown(model, 'rate_limit', err, now);
+        rateLimitedCount += 1;
+        if (cooldownMs < shortestCooldownMs) shortestCooldownMs = cooldownMs;
+        const isDaily = /per\s*day|daily/i.test(errMsg);
+        const switchHint = nextModel ? `switching to ${nextModel}` : 'no remaining ready model';
         console.warn(
-          `Gemini model ${model} transiently failed (${errMsg.slice(0, 180)}); cooling down ${Math.round(cooldownMs / 1000)}s and trying fallback.`
+          `[gemini] ${model} hit ${isDaily ? 'daily ' : ''}quota/rate limit; ${switchHint} (retry check in ${Math.round(cooldownMs / 1000)}s).`
         );
         continue;
       }
 
-      console.warn(`Gemini model ${model} failed: ${errMsg.slice(0, 220)}`);
+      if (kind === 'transient' || kind === 'not_found') {
+        const cooldownMs = markGeminiModelCooldown(model, kind, err, nowFn());
+        console.warn(
+          `[gemini] ${model} failed (${kind}: ${errMsg.slice(0, 180)}); cooling down ${Math.round(cooldownMs / 1000)}s${nextModel ? ` and switching to ${nextModel}` : ''}.`
+        );
+        continue;
+      }
+
+      console.warn(
+        `[gemini] ${model} failed (${kind}): ${errMsg.slice(0, 220)}${nextModel ? `; trying ${nextModel}` : ''}`
+      );
       continue;
     }
+  }
+
+  if (rateLimitedCount === models.length && models.length > 0) {
+    const waitSecs = Math.max(
+      1,
+      Math.ceil(
+        (Number.isFinite(shortestCooldownMs) ? shortestCooldownMs : DEFAULT_RATE_LIMIT_COOLDOWN_MS) / 1000
+      )
+    );
+    throw new Error(
+      `Both Gemini models (${models.join(' and ')}) hit their quota/rate limit (429 RESOURCE_EXHAUSTED). Please retry in ${waitSecs}s.`
+    );
   }
 
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
@@ -407,24 +524,43 @@ async function runJsonInteractionWithFallback(
   ai: GoogleGenAI,
   opts: JsonInteractionOptions
 ): Promise<{ text: string; modelUsed: string; webSources: AiWebSource[] }> {
+  const deadlineMs =
+    typeof opts.totalBudgetMs === 'number' && opts.totalBudgetMs > 0
+      ? Date.now() + opts.totalBudgetMs
+      : null;
+  const ctxTag = opts.logContext || 'json';
+
   const { result, modelUsed } = await executeWithGeminiFallback(async (model) => {
     const wantsSearch = Boolean(opts.useGoogleSearch);
-    const modes = wantsSearch
+    const modes: InteractionMode[] = wantsSearch
       ? [
-          { includeSearch: true, includeSchema: true },
-          { includeSearch: true, includeSchema: false },
-          { includeSearch: false, includeSchema: true },
-          { includeSearch: false, includeSchema: false },
+          { includeSearch: true, jsonMode: 'schema' },
+          { includeSearch: true, jsonMode: 'prompt_only' },
+          { includeSearch: false, jsonMode: 'schema' },
+          { includeSearch: false, jsonMode: 'unconstrained' },
         ]
       : [
-          { includeSearch: false, includeSchema: true },
-          { includeSearch: false, includeSchema: false },
+          { includeSearch: false, jsonMode: 'schema' },
+          { includeSearch: false, jsonMode: 'unconstrained' },
+          { includeSearch: false, jsonMode: 'prompt_only' },
         ];
 
     let lastErr: unknown;
     for (let i = 0; i < modes.length; i++) {
+      let effectiveTimeoutMs = opts.timeoutMs ?? 60_000;
+      if (deadlineMs !== null) {
+        const remainingMs = deadlineMs - Date.now();
+        if (remainingMs <= 1_500) {
+          throw lastErr instanceof Error
+            ? lastErr
+            : new Error(`Gemini ${model} request timed out before completing.`);
+        }
+        effectiveTimeoutMs = Math.min(effectiveTimeoutMs, remainingMs);
+      }
+
+      const mode = modes[i];
       try {
-        const out = await runSingleInteraction(ai, model, opts, modes[i]);
+        const out = await runSingleInteraction(ai, model, opts, mode, effectiveTimeoutMs);
         // Ensure the response contains a parseable non-empty JSON object before accepting it.
         parseLooseGeminiJson(out.text);
         return out;
@@ -433,10 +569,13 @@ async function runJsonInteractionWithFallback(
         const kind = classifyGeminiError(err);
         const msg = err instanceof Error ? err.message : '';
         const isParseOrEmpty = msg.includes('invalid JSON') || msg.includes('empty response');
-        // Immediately bubble up quota/rate-limit and transient failures so the fallback model runs.
+        // Immediately bubble up auth, quota/rate-limit, not_found, and transient failures so failover runs.
         if (kind !== 'bad_request' && !isParseOrEmpty) {
           throw err;
         }
+        console.warn(
+          `[gemini:${ctxTag}] ${model} mode (search=${mode.includeSearch}, json=${mode.jsonMode}) failed (${kind}): ${msg.slice(0, 180)}`
+        );
         if (i === modes.length - 1) {
           throw err;
         }
@@ -602,9 +741,26 @@ function normalizeRawAttributePairs(rawEntries: unknown): Array<{ name: string; 
   if (Array.isArray(rawEntries)) {
     for (const entry of rawEntries) {
       if (!isRecordObject(entry)) continue;
-      const rawName = entry.name ?? entry.key ?? entry.attribute ?? entry.field ?? entry.attrName;
+      const rawName =
+        entry.name ??
+        entry.key ??
+        entry.attribute ??
+        entry.field ??
+        entry.attrName ??
+        entry.attributeName ??
+        entry.attribute_name ??
+        entry.label ??
+        entry.id;
       if (typeof rawName !== 'string' || !rawName.trim()) continue;
-      const rawVal = entry.value ?? entry.val ?? entry.selectedValue ?? entry.answer;
+      const rawVal =
+        entry.value ??
+        entry.val ??
+        entry.selectedValue ??
+        entry.selected_value ??
+        entry.answer ??
+        entry.option ??
+        entry.values ??
+        entry.text;
       pairs.push({ name: rawName.trim(), value: rawVal });
     }
   } else if (isRecordObject(rawEntries)) {
@@ -613,6 +769,29 @@ function normalizeRawAttributePairs(rawEntries: unknown): Array<{ name: string; 
     }
   }
   return pairs;
+}
+
+function extractRawAttributeEntries(parsed: Record<string, unknown>): unknown {
+  const nestedLf = isRecordObject(parsed.listingFields)
+    ? parsed.listingFields
+    : isRecordObject(parsed.listing_fields)
+      ? parsed.listing_fields
+      : null;
+  const candidates = [
+    parsed.attributeValues,
+    parsed.attribute_values,
+    parsed.attributes,
+    parsed.mappedAttributes,
+    parsed.mapped_attributes,
+    nestedLf?.attributeValues,
+    nestedLf?.attribute_values,
+    nestedLf?.attributes,
+  ];
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate) && candidate.length > 0) return candidate;
+    if (isRecordObject(candidate) && Object.keys(candidate).length > 0) return candidate;
+  }
+  return candidates.find((c) => c !== undefined) ?? [];
 }
 
 /**
@@ -1362,6 +1541,13 @@ const OPTION_TOKEN_SYNONYMS: Record<string, string[]> = {
   lipo: ['lithium', 'polymer'],
   liion: ['lithium', 'ion'],
   unisex: ['men', 'women', 'both'],
+  men: ['mens'],
+  mens: ['men'],
+  women: ['womens'],
+  womens: ['women'],
+  kids: ['child', 'children'],
+  child: ['kids', 'children'],
+  children: ['kids', 'child'],
   wireless: ['bluetooth', 'cordless'],
   bluetooth: ['wireless'],
   waterresistant: ['splashproof'],
@@ -1374,6 +1560,10 @@ const OPTION_NEGATION_RE = /\b(?:no|non|not|without|none|never|free)\b/i;
 
 function normalizeAttrKeySlug(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function normalizeUnicodeCompact(value: string): string {
+  return value.trim().toLowerCase().replace(/[\s\-_.,/\\|()[\]{}:;'"!?]+/g, '');
 }
 
 function tokenizeOption(value: string): Set<string> {
@@ -1403,12 +1593,37 @@ function matchSingleOptionValue(clean: string, options: string[]): string {
   const exact = options.find((o) => o === clean);
   if (exact) return exact;
   const low = clean.toLowerCase();
-  const ci = options.find((o) => o.toLowerCase() === low);
+  const ci = options.find((o) => o.trim().toLowerCase() === low);
   if (ci) return ci;
+
+  // Boolean shorthand for Yes/No select dropdowns
+  if (/^(?:true|yes|1|y)$/i.test(low)) {
+    const yesOpt = options.find((o) => /^yes$/i.test(o.trim()));
+    if (yesOpt) return yesOpt;
+  } else if (/^(?:false|no|0|n)$/i.test(low)) {
+    const noOpt = options.find((o) => /^no$/i.test(o.trim()));
+    if (noOpt) return noOpt;
+  }
+
+  // Negated shorthand (e.g. "None" or "No" -> "No Warranty" / "None" when an option matches)
+  if (/^(?:none|no|not included|not available|without|n\/a|non[- ]?applicable)$/i.test(low)) {
+    const exactNone = options.find((o) => /^(?:none|no|no warranty|not applicable|no brand)$/i.test(o.trim()));
+    if (exactNone) return exactNone;
+    const negatedOpts = options.filter((o) => OPTION_NEGATION_RE.test(o.trim().toLowerCase()));
+    if (negatedOpts.length === 1) return negatedOpts[0];
+  }
+
   const slug = normalizeAttrKeySlug(clean);
   if (slug.length >= 2) {
     const bySlug = options.find((o) => normalizeAttrKeySlug(o) === slug);
     if (bySlug) return bySlug;
+  } else {
+    // Non-ASCII (e.g. Urdu) exact match ignoring spacing/punctuation
+    const uni = normalizeUnicodeCompact(clean);
+    if (uni.length >= 1) {
+      const byUni = options.find((o) => normalizeUnicodeCompact(o) === uni);
+      if (byUni) return byUni;
+    }
   }
   const cleanNeg = OPTION_NEGATION_RE.test(low);
   if (low.length >= 2) {
@@ -1584,7 +1799,7 @@ export function mapAiAttributeValuesToSpecs(
 }
 
 function formatCompactAttributeLine(attr: MarketplaceAttribute, hintText: string): string {
-  const maxOpts = attr.required ? 50 : 25;
+  const maxOpts = attr.required ? 40 : 20;
   const tag = attr.required ? 'REQUIRED' : 'optional';
   const base = `- ${attr.name} ("${attr.label}") [${tag}, ${attr.inputType}]`;
   if (!Array.isArray(attr.options) || attr.options.length === 0) return base;
@@ -1593,11 +1808,23 @@ function formatCompactAttributeLine(attr: MarketplaceAttribute, hintText: string
   return `${base} options: ${picked.join(' | ')}${more}`;
 }
 
+const PLACEHOLDER_EXISTING_RE =
+  /^(?:null|undefined|n\/a|na|unknown|not\s+(?:available|applicable|specified|known|provided|found)|tbd|todo|-+|—+|\?+)$/i;
+
 function hasScalarValue(value: unknown): boolean {
   if (value === undefined || value === null) return false;
   if (typeof value === 'boolean') return true;
   if (typeof value === 'number') return Number.isFinite(value);
-  return String(value).trim() !== '';
+  const trimmed = String(value).trim();
+  return trimmed !== '' && !PLACEHOLDER_EXISTING_RE.test(trimmed);
+}
+
+function hasValidExistingAttrValue(attr: MarketplaceAttribute, value: unknown): boolean {
+  if (!hasScalarValue(value)) return false;
+  if (attr.inputType === 'select' && Array.isArray(attr.options) && attr.options.length > 0) {
+    return attr.options.includes(String(value).trim());
+  }
+  return true;
 }
 
 export async function fillMarketplaceListingFieldsWithGemini(params: {
@@ -1620,32 +1847,19 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
   marketplaceLabel: string;
   existingValues?: Record<string, string | number | boolean>;
 }): Promise<AiFillListingFieldsResult> {
-  const ai = getGeminiClient();
-  const imageParts = await loadImageInputParts(params.imageRefs || [], params.uid, 4);
+  // Keep total wall-clock work comfortably under Render's 100s HTTP proxy timeout.
+  const deadlineMs = Date.now() + 70_000;
   const meta = params.product.aiMetadata;
+  const prodAttrs = params.product.attributes || {};
+  const existingValues = params.existingValues || {};
 
-  const hintText = [
-    params.product.name,
-    params.product.brand,
-    params.categoryName,
-    params.product.description,
-    ...(meta?.highlights || []),
-    ...(meta?.keyFeatures || []),
-    ...(meta?.visibleCharacteristics || []),
-    ...(meta?.searchKeywords || []),
-    meta?.rawSupplierInfo || '',
-    JSON.stringify(params.product.attributes || {}),
-    JSON.stringify(params.existingValues || {}),
-  ]
-    .filter(Boolean)
-    .join(' ');
-
-  const prioritizedAttrs = params.attributes
-    .filter((attr) => !CORE_LISTING_ATTR_KEYS_LOWER.has(attr.name.trim().toLowerCase()))
-    .sort((a, b) => Number(Boolean(b.required)) - Number(Boolean(a.required)))
-    .slice(0, 100);
-
-  const attrLines = prioritizedAttrs.map((attr) => formatCompactAttributeLine(attr, hintText));
+  const descTrimmed = (params.product.description || '').trim();
+  const hasRichContext =
+    descTrimmed.length >= 80 ||
+    (meta?.highlights?.length || 0) >= 2 ||
+    (meta?.keyFeatures?.length || 0) >= 2 ||
+    (meta?.rawSupplierInfo || '').trim().length >= 80 ||
+    Object.keys(prodAttrs).length >= 3;
 
   const currentWeightKg = parseWeightKg(params.product.weight);
   const dimUnit = params.product.dimensions?.unit || 'cm';
@@ -1659,9 +1873,86 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
     params.product.dimensions?.height ? `${params.product.dimensions.height} ${dimUnit}` : 0
   );
 
-  const hasAllDims = currentLengthCm > 0 && currentWidthCm > 0 && currentHeightCm > 0;
-  const existingBrand = params.product.brand?.trim() || '';
-  const existingSku = params.product.sku?.trim() || '';
+  const existingBrand = (params.product.brand || '').trim();
+  const existingSku = (params.product.sku || '').trim();
+  const existingUrdu =
+    (typeof prodAttrs.urduName === 'string' && prodAttrs.urduName.trim()) ||
+    (typeof existingValues.name_ur === 'string' && existingValues.name_ur.trim()) ||
+    '';
+  const existingDanger =
+    typeof prodAttrs.dangerousGoods === 'string' ? prodAttrs.dangerousGoods.trim() : '';
+
+  const needWeightInitial = currentWeightKg <= 0;
+  const needLengthInitial = currentLengthCm <= 0;
+  const needWidthInitial = currentWidthCm <= 0;
+  const needHeightInitial = currentHeightCm <= 0;
+  const needUrduInitial = !existingUrdu;
+  const needBrandInitial = !existingBrand;
+  const needSkuInitial = !existingSku;
+  const needDescInitial = descTrimmed.length < 20;
+  const needHighlightsInitial = (meta?.highlights?.length || 0) < 2;
+  const needTitleInitial = !params.product.name.trim();
+  const needDangerInitial = !existingDanger;
+
+  const allTargetAttrs = params.attributes
+    .filter((attr) => !CORE_LISTING_ATTR_KEYS_LOWER.has(attr.name.trim().toLowerCase()))
+    .sort((a, b) => Number(Boolean(b.required)) - Number(Boolean(a.required)))
+    .slice(0, 100);
+
+  const unfilledAttrs = allTargetAttrs
+    .filter((attr) => !hasValidExistingAttrValue(attr, existingValues[attr.name]))
+    .slice(0, 80);
+
+  const missingCoreKeys: string[] = [
+    ...(needWeightInitial ? ['packageWeight'] : []),
+    ...(needLengthInitial ? ['packageLength'] : []),
+    ...(needWidthInitial ? ['packageWidth'] : []),
+    ...(needHeightInitial ? ['packageHeight'] : []),
+    ...(needTitleInitial ? ['listingTitle'] : []),
+    ...(needUrduInitial ? ['urduName'] : []),
+    ...(needBrandInitial ? ['brand'] : []),
+    ...(needSkuInitial ? ['sellerSku'] : []),
+    ...(needDescInitial ? ['description'] : []),
+    ...(needHighlightsInitial ? ['highlights'] : []),
+    ...(needDangerInitial ? ['dangerousGoods'] : []),
+  ];
+
+  if (unfilledAttrs.length === 0 && missingCoreKeys.length === 0) {
+    return {
+      mappedAttributes: {},
+      listingFields: {
+        dangerousGoods: normalizeDangerousGoods(existingDanger || 'None'),
+      },
+      webSources: [],
+      modelUsed: '',
+    };
+  }
+
+  const ai = getGeminiClient();
+  const imageParts = await loadImageInputParts(
+    params.imageRefs || [],
+    params.uid,
+    hasRichContext ? 2 : 3
+  );
+
+  const hintText = [
+    params.product.name,
+    params.product.brand,
+    params.categoryName,
+    descTrimmed,
+    ...(meta?.highlights || []),
+    ...(meta?.keyFeatures || []),
+    ...(meta?.visibleCharacteristics || []),
+    ...(meta?.searchKeywords || []),
+    meta?.rawSupplierInfo || '',
+    JSON.stringify(prodAttrs),
+    JSON.stringify(existingValues),
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const attrLines = unfilledAttrs.map((attr) => formatCompactAttributeLine(attr, hintText));
+  const hasAllDims = !needLengthInitial && !needWidthInitial && !needHeightInitial;
 
   const productContextLines = [
     `Selected Category: ${params.categoryName}`,
@@ -1669,46 +1960,52 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
     `Brand: ${existingBrand || 'MISSING — provide detected brand or "No Brand"'}`,
     `SKU: ${existingSku || 'MISSING — generate a short uppercase alphanumeric sellerSku (e.g. BRD-ITEM-001)'}`,
     params.product.price ? `Price: ${params.product.currency || 'PKR'} ${params.product.price}` : '',
-    currentWeightKg > 0
-      ? `Current Package Weight (kg): ${currentWeightKg}`
-      : 'Package Weight (kg): MISSING — MUST return a realistic packed shipping parcel weight in kg (plain number > 0, NEVER 0 or null).',
+    existingUrdu ? `Urdu Name (already filled — do not repeat): ${existingUrdu}` : 'Urdu Name: MISSING — provide natural Urdu script.',
+    !needWeightInitial
+      ? `Package Weight (kg, already filled): ${currentWeightKg}`
+      : 'Package Weight (kg): MISSING — MUST return a realistic packed shipping parcel weight in kg (plain number > 0, NEVER 0).',
     hasAllDims
-      ? `Current Package Dimensions (cm): ${currentLengthCm} x ${currentWidthCm} x ${currentHeightCm}`
-      : `Package Dimensions (cm): MISSING (L=${currentLengthCm || 'missing'}, W=${currentWidthCm || 'missing'}, H=${currentHeightCm || 'missing'}) — MUST return realistic packed shipping-box packageLength, packageWidth, packageHeight in cm (plain numbers > 0, NEVER 0 or null).`,
-    params.product.description ? `Description:\n${params.product.description.slice(0, 2500)}` : '',
-    meta?.highlights?.length ? `Highlights: ${JSON.stringify(meta.highlights)}` : '',
+      ? `Package Dimensions (cm, already filled): ${currentLengthCm} x ${currentWidthCm} x ${currentHeightCm}`
+      : `Package Dimensions (cm): MISSING (L=${currentLengthCm || 'missing'}, W=${currentWidthCm || 'missing'}, H=${currentHeightCm || 'missing'}) — MUST return realistic packed shipping-box packageLength, packageWidth, packageHeight in cm (plain numbers > 0, NEVER 0).`,
+    descTrimmed ? `Description${needDescInitial ? '' : ' (already filled — do NOT repeat in listingFields)'}:\n${descTrimmed.slice(0, 2200)}` : '',
+    meta?.highlights?.length ? `Highlights${needHighlightsInitial ? '' : ' (already filled — do NOT repeat)'}: ${JSON.stringify(meta.highlights)}` : '',
     meta?.keyFeatures?.length ? `Key Features: ${JSON.stringify(meta.keyFeatures)}` : '',
     meta?.visibleCharacteristics?.length
       ? `Visible Characteristics: ${JSON.stringify(meta.visibleCharacteristics)}`
       : '',
     meta?.searchKeywords?.length ? `Search Keywords: ${JSON.stringify(meta.searchKeywords)}` : '',
     meta?.rawSupplierInfo?.trim()
-      ? `Raw Supplier Info:\n${meta.rawSupplierInfo.trim().slice(0, 3000)}`
+      ? `Raw Supplier Info:\n${meta.rawSupplierInfo.trim().slice(0, 2500)}`
       : '',
-    params.product.attributes && Object.keys(params.product.attributes).length > 0
-      ? `Existing Product Attributes: ${JSON.stringify(params.product.attributes).slice(0, 2000)}`
+    Object.keys(prodAttrs).length > 0
+      ? `Existing Product Attributes: ${JSON.stringify(prodAttrs).slice(0, 1800)}`
       : '',
-    params.existingValues && Object.keys(params.existingValues).length > 0
-      ? `Already-Filled Form Values: ${JSON.stringify(params.existingValues).slice(0, 2000)}`
+    Object.keys(existingValues).length > 0
+      ? `Already-Filled Form Values: ${JSON.stringify(existingValues).slice(0, 1500)}`
       : '',
   ].filter(Boolean);
 
+  const shouldUseSearch = !hasRichContext;
   const promptText = [
     `Fill the MAXIMUM POSSIBLE accurate ${params.marketplaceLabel} listing fields and category attributes for the product below.`,
-    'Inspect ALL attached images carefully (including packaging/back labels for weight, dimensions, capacity, ingredients, model, and ports) AND use Google Search to look up official specs.',
+    shouldUseSearch
+      ? 'Inspect ALL attached images carefully (including labels/packaging) AND use Google Search to look up official specs.'
+      : 'Use the attached images and the product details below (do not skip obvious attributes).',
     '',
     'CRITICAL RULES:',
-    '1. Output "listingFields" FIRST and completely: urduName (natural Urdu script), brand (or "No Brand"), sellerSku, description, highlights (3 to 6 concise bullets), packageWeight (kg, plain number strictly > 0), packageLength/packageWidth/packageHeight (cm, plain numbers strictly > 0), productVolume (e.g. "250 ml" for liquids/containers or ""), and dangerousGoods ("None" or comma-separated subset of Battery, Flammable, Liquid).',
-    '2. PACKAGE WEIGHT & DIMENSIONS ARE MANDATORY: If exact retail box specs are not listed online, estimate a realistic PACKED shipping parcel weight (kg) and box length/width/height (cm, including protective packaging) for this exact product type and size. NEVER return 0, null, or omit packageWeight, packageLength, packageWidth, or packageHeight.',
-    '3. MAXIMUM ATTRIBUTE COVERAGE: In "attributeValues", fill 100% of [REQUIRED] attributes AND as many [optional] attributes as can be accurately inferred from the images, title, description, highlights, category, or Google Search (e.g. color, material, model, power/connectivity, compatible model, gender/age group, occasion, pattern, warranty type, what is in the box, pack size, capacity, features).',
-    '4. For each entry in "attributeValues", set "name" to the EXACT key before ("Label") — NOT the label. When "options:" are listed, pick an EXACT option string from that list. Do NOT emit placeholder text like "N/A", "Unknown", or "null".',
+    missingCoreKeys.length > 0
+      ? `1. In "listingFields", fill ALL missing fields: ${missingCoreKeys.join(', ')}. Omit already-filled long fields (like description, listingTitle, highlights) so your output stays focused on "attributeValues".`
+      : '1. Core listing fields are already filled — keep "listingFields" minimal (e.g. `{}`) and spend your output budget filling "attributeValues".',
+    '2. Whenever packageWeight (kg) or packageLength/packageWidth/packageHeight (cm) are missing, return realistic PACKED shipping parcel numbers strictly > 0 (estimate from product type if exact retail box specs are unknown; NEVER 0 or null).',
+    '3. MAXIMUM ATTRIBUTE COVERAGE: In "attributeValues", fill 100% of [REQUIRED] attributes AND as many [optional] attributes as can be accurately inferred (color, material, model, power/connectivity, compatible model, gender/age group, occasion, pattern, warranty type, what is in the box, pack size, capacity, features).',
+    '4. For each entry in "attributeValues", set "name" to the EXACT key before ("Label") — NOT the label. When "options:" are listed, pick an EXACT option string from that list. Do NOT emit "N/A", "Unknown", or "null".',
     '5. NEVER invent certifications (FDA, CE, ISO, RoHS, PTA approved, Halal) unless visibly printed or verified.',
     '',
     ...productContextLines,
     '',
     attrLines.length > 0
-      ? `Marketplace Category Attributes (${attrLines.length} total — fill every [REQUIRED] and maximum possible [optional]):\n${attrLines.join('\n')}`
-      : 'No extra category attributes were provided — focus on filling every field inside listingFields accurately, including packageWeight, packageLength, packageWidth, and packageHeight.',
+      ? `Unfilled Marketplace Category Attributes (${attrLines.length} total — fill every [REQUIRED] and maximum possible [optional]):\n${attrLines.join('\n')}`
+      : 'All extra category attributes are already filled — focus on the missing listingFields above.',
   ].join('\n');
 
   const schema = {
@@ -1716,12 +2013,12 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
     properties: {
       listingFields: {
         type: 'object',
-        description: 'Core Daraz listing & shipping parcel fields. ALWAYS emit first with strictly positive shipping numbers.',
+        description: 'Missing core listing & shipping parcel fields only.',
         properties: {
-          packageWeight: { type: 'number', description: 'Packed shipping parcel weight in kg (strictly > 0, e.g. 0.45, NEVER 0).' },
-          packageLength: { type: 'number', description: 'Packed shipping parcel length in cm (strictly > 0, e.g. 20, NEVER 0).' },
-          packageWidth: { type: 'number', description: 'Packed shipping parcel width in cm (strictly > 0, e.g. 14, NEVER 0).' },
-          packageHeight: { type: 'number', description: 'Packed shipping parcel height in cm (strictly > 0, e.g. 8, NEVER 0).' },
+          packageWeight: { type: 'number', description: 'Packed shipping parcel weight in kg (strictly > 0).' },
+          packageLength: { type: 'number', description: 'Packed shipping parcel length in cm (strictly > 0).' },
+          packageWidth: { type: 'number', description: 'Packed shipping parcel width in cm (strictly > 0).' },
+          packageHeight: { type: 'number', description: 'Packed shipping parcel height in cm (strictly > 0).' },
           listingTitle: { type: 'string' },
           urduName: { type: 'string', description: 'Natural product name in Urdu script.' },
           brand: { type: 'string', description: 'Brand name or "No Brand".' },
@@ -1734,18 +2031,7 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
             description: '"None" or comma-separated subset of: Battery, Flammable, Liquid.',
           },
         },
-        required: [
-          'packageWeight',
-          'packageLength',
-          'packageWidth',
-          'packageHeight',
-          'listingTitle',
-          'urduName',
-          'brand',
-          'description',
-          'highlights',
-          'dangerousGoods',
-        ],
+        ...(missingCoreKeys.length > 0 ? { required: missingCoreKeys } : {}),
       },
       attributeValues: {
         type: 'array',
@@ -1764,38 +2050,47 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
   };
 
   const input: InteractionInputPart[] = [...imageParts, { type: 'text', text: promptText }];
+  const pass1BudgetMs = Math.max(15_000, Math.min(48_000, deadlineMs - Date.now() - 18_000));
   const { text, modelUsed, webSources } = await runJsonInteractionWithFallback(ai, {
     input,
     systemInstruction:
-      'You are a senior Daraz Pakistan & multi-marketplace catalog specialist. Always populate packed shipping weight (kg) and length/width/height (cm) as strictly positive numbers (researched or realistic parcel estimates), fill every required attribute using exact allowed dropdown options, and fill the maximum possible number of accurate optional attributes without inventing certifications.',
+      'You are a senior Daraz Pakistan & multi-marketplace catalog specialist. Populate any missing packed shipping weight (kg) and length/width/height (cm) as strictly positive numbers, fill every required attribute using exact allowed dropdown options, and fill the maximum possible number of accurate optional attributes without repeating already-filled descriptions or inventing certifications.',
     schema,
-    useGoogleSearch: true,
-    timeoutMs: 90_000,
+    useGoogleSearch: shouldUseSearch,
+    timeoutMs: 32_000,
+    totalBudgetMs: pass1BudgetMs,
     thinkingLevel: 'low',
+    logContext: 'fill-listing',
   });
 
+  let finalModelUsed = modelUsed;
   const parsed = parseLooseGeminiJson<Record<string, unknown>>(text);
-  const rawAttrEntries = parsed.attributeValues ?? parsed.attribute_values ?? parsed.attributes;
+  const rawAttrEntries = extractRawAttributeEntries(parsed);
   const mappedAttributes = mapAiAttributeValuesToSpecs(params.attributes, rawAttrEntries);
   const listingFields = extractListingFieldsFromAiResponse(parsed, rawAttrEntries);
 
   // Single bounded follow-up pass if mandatory shipping specs, required attributes, or too many attributes remain blank
-  const needWeight = currentWeightKg <= 0 && !(listingFields.packageWeight && listingFields.packageWeight > 0);
-  const needLength = currentLengthCm <= 0 && !(listingFields.packageLength && listingFields.packageLength > 0);
-  const needWidth = currentWidthCm <= 0 && !(listingFields.packageWidth && listingFields.packageWidth > 0);
-  const needHeight = currentHeightCm <= 0 && !(listingFields.packageHeight && listingFields.packageHeight > 0);
+  const needWeight = needWeightInitial && !(listingFields.packageWeight && listingFields.packageWeight > 0);
+  const needLength = needLengthInitial && !(listingFields.packageLength && listingFields.packageLength > 0);
+  const needWidth = needWidthInitial && !(listingFields.packageWidth && listingFields.packageWidth > 0);
+  const needHeight = needHeightInitial && !(listingFields.packageHeight && listingFields.packageHeight > 0);
   const missingShipping = needWeight || needLength || needWidth || needHeight;
 
-  const isAttrFilled = (attrName: string): boolean =>
-    hasScalarValue(mappedAttributes[attrName]) || hasScalarValue(params.existingValues?.[attrName]);
+  const isAttrFilled = (attr: MarketplaceAttribute): boolean =>
+    hasScalarValue(mappedAttributes[attr.name]) || hasValidExistingAttrValue(attr, existingValues[attr.name]);
 
-  const missingRequired = prioritizedAttrs.filter((a) => a.required && !isAttrFilled(a.name));
-  const missingOptional = prioritizedAttrs.filter((a) => !a.required && !isAttrFilled(a.name));
-  const filledAttrCount = prioritizedAttrs.length - missingRequired.length - missingOptional.length;
+  const missingRequired = unfilledAttrs.filter((a) => a.required && !isAttrFilled(a));
+  const missingOptional = unfilledAttrs.filter((a) => !a.required && !isAttrFilled(a));
+  const newlyFilledCount = unfilledAttrs.length - missingRequired.length - missingOptional.length;
   const lowOptionalCoverage =
-    prioritizedAttrs.length >= 4 && filledAttrCount < Math.min(4, Math.ceil(prioritizedAttrs.length * 0.25));
+    unfilledAttrs.length >= 4 &&
+    newlyFilledCount < Math.min(8, Math.ceil(unfilledAttrs.length * 0.4));
 
-  if (missingShipping || missingRequired.length > 0 || lowOptionalCoverage) {
+  const remainingForRetryMs = deadlineMs - Date.now();
+  if (
+    remainingForRetryMs >= 14_000 &&
+    (missingShipping || missingRequired.length > 0 || lowOptionalCoverage)
+  ) {
     try {
       const retryAttrs = [
         ...missingRequired,
@@ -1810,10 +2105,10 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
       ].filter(Boolean);
 
       const retryPrompt = [
-        'Your previous response left some required shipping fields or category attributes blank. Complete ONLY the missing items listed below for this product.',
+        'Complete ONLY the missing shipping fields and category attributes listed below for this product.',
         `Product: ${params.product.name}${existingBrand ? ` (${existingBrand})` : ''}`,
         `Category: ${params.categoryName}`,
-        params.product.description ? `Summary: ${params.product.description.slice(0, 1200)}` : '',
+        descTrimmed ? `Summary: ${descTrimmed.slice(0, 1200)}` : '',
         meta?.highlights?.length ? `Highlights: ${meta.highlights.slice(0, 6).join(' | ')}` : '',
         '',
         missingDimLabels.length > 0
@@ -1863,12 +2158,15 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
           'You are completing missing Daraz listing fields. Always give realistic positive packed shipping weight (kg) and dimensions (cm) when requested (never 0), and return exact allowed dropdown options for category attributes.',
         schema: retrySchema,
         useGoogleSearch: false,
-        timeoutMs: 40_000,
+        timeoutMs: Math.min(25_000, remainingForRetryMs - 2_000),
+        totalBudgetMs: remainingForRetryMs - 1_500,
         thinkingLevel: 'low',
+        logContext: 'fill-listing-retry',
       });
 
+      finalModelUsed = retryOut.modelUsed || finalModelUsed;
       const retryParsed = parseLooseGeminiJson<Record<string, unknown>>(retryOut.text);
-      const retryRawAttrs = retryParsed.attributeValues ?? retryParsed.attribute_values ?? retryParsed.attributes;
+      const retryRawAttrs = extractRawAttributeEntries(retryParsed);
       const retryFields = extractListingFieldsFromAiResponse(retryParsed, retryRawAttrs);
 
       if (!listingFields.packageWeight && retryFields.packageWeight) listingFields.packageWeight = retryFields.packageWeight;
@@ -1900,7 +2198,7 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
       dangerousGoods: listingFields.dangerousGoods ?? 'None',
     },
     webSources,
-    modelUsed,
+    modelUsed: finalModelUsed,
   };
 }
 

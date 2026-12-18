@@ -1253,6 +1253,71 @@ export class DarazAdapter implements MarketplaceAdapter {
     };
   }
 
+  private async requestLiveAttributes(
+    baseUrl: URL,
+    ctx: AdapterContext,
+    cleanCategoryId: string,
+    options: { includeAccessToken: boolean; languageCode?: string }
+  ): Promise<
+    | {
+        ok: true;
+        items: Array<{
+          name?: string;
+          label?: string;
+          enLabel?: string;
+          is_mandatory?: number | string | boolean;
+          input_type?: string;
+          options?: Array<{ name?: string; enName?: string; label?: string; value?: string } | string>;
+        }>;
+      }
+    | { ok: false; body: DarazApiEnvelope<unknown>; errorMessage: string }
+  > {
+    const businessParams: Record<string, string> = {
+      primary_category_id: cleanCategoryId,
+      ...(options.languageCode ? { language_code: options.languageCode } : {}),
+    };
+    const auth = this.authenticate(ctx, '/category/attributes/get', businessParams, {
+      includeAccessToken: options.includeAccessToken,
+    });
+    const params = new URLSearchParams(auth.queryParams);
+    const res = await fetch(`${baseUrl.toString().replace(/\/$/, '')}/category/attributes/get?${params.toString()}`, {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(15000),
+    });
+    const body = await parseJsonEnvelope<
+      Array<{
+        name?: string;
+        label?: string;
+        enLabel?: string;
+        is_mandatory?: number | string | boolean;
+        input_type?: string;
+        options?: Array<{ name?: string; enName?: string; label?: string; value?: string } | string>;
+      }>
+    >(res);
+    if (!res.ok) {
+      throw new Error(
+        body
+          ? `Daraz live attributes API returned HTTP ${res.status}: ${formatDarazError(body, 'Request failed.')}`
+          : `Daraz live attributes API returned HTTP ${res.status}.`
+      );
+    }
+    if (!body) {
+      throw new Error('Daraz attributes API returned an invalid response.');
+    }
+    if (!isDarazSuccessCode(body.code)) {
+      return {
+        ok: false,
+        body,
+        errorMessage: `Daraz attributes API rejected request: ${formatDarazError(body, 'Unexpected response.')}`,
+      };
+    }
+    return {
+      ok: true,
+      items: Array.isArray(body.data) ? body.data : [],
+    };
+  }
+
   async fetchAttributes(
     ctx: AdapterContext,
     categoryId: string
@@ -1266,42 +1331,53 @@ export class DarazAdapter implements MarketplaceAdapter {
         throw new Error('categoryId is required to fetch Daraz category attributes.');
       }
       const baseUrl = await this.getBaseUrl(ctx);
-      const auth = this.authenticate(ctx, '/category/attributes/get', {
-        primary_category_id: cleanCategoryId,
+      const hasAccessToken = Boolean((ctx.secrets.accessToken || '').trim());
+      let usedAccessToken = hasAccessToken;
+      let attempt = await this.requestLiveAttributes(baseUrl, ctx, cleanCategoryId, {
+        includeAccessToken: hasAccessToken,
       });
-      const params = new URLSearchParams(auth.queryParams);
-      const res = await fetch(`${baseUrl.toString().replace(/\/$/, '')}/category/attributes/get?${params.toString()}`, {
-        method: 'GET',
-        redirect: 'error',
-        signal: AbortSignal.timeout(15000),
-      });
-      const body = await parseJsonEnvelope<
-        Array<{
-          name?: string;
-          label?: string;
-          enLabel?: string;
-          is_mandatory?: number | string | boolean;
-          input_type?: string;
-          options?: Array<{ name?: string; enName?: string; label?: string } | string>;
-        }>
-      >(res);
-      if (!res.ok) {
-        throw new Error(
-          body
-            ? `Daraz live attributes API returned HTTP ${res.status}: ${formatDarazError(body, 'Request failed.')}`
-            : `Daraz live attributes API returned HTTP ${res.status}.`
-        );
+
+      if (!attempt.ok && hasAccessToken && isDarazAccessTokenError(attempt.body)) {
+        try {
+          const tokenless = await this.requestLiveAttributes(baseUrl, ctx, cleanCategoryId, {
+            includeAccessToken: false,
+          });
+          if (tokenless.ok) {
+            attempt = tokenless;
+            usedAccessToken = false;
+          }
+        } catch {
+          // Keep original Daraz token error below.
+        }
       }
-      if (!body || !isDarazSuccessCode(body.code)) {
-        throw new Error(
-          body
-            ? `Daraz attributes API rejected request: ${formatDarazError(body, 'Unexpected response.')}`
-            : 'Daraz attributes API returned an invalid response.'
-        );
+
+      if (!attempt.ok) {
+        throw new Error(attempt.errorMessage);
       }
+
+      let rawItems = attempt.items;
+      if (rawItems.length === 0) {
+        try {
+          const localized = await this.requestLiveAttributes(baseUrl, ctx, cleanCategoryId, {
+            includeAccessToken: usedAccessToken,
+            languageCode: 'en_US',
+          });
+          if (localized.ok && localized.items.length > 0) {
+            rawItems = localized.items;
+          }
+        } catch {
+          // Keep empty result from primary response.
+        }
+      }
+
       const isMandatoryFlag = (val: unknown): boolean => val === 1 || val === '1' || val === true;
-      const mappedAttrs: MarketplaceAttribute[] = (Array.isArray(body.data) ? body.data : [])
-        .filter((a) => typeof a?.name === 'string' && a.name.trim() !== '')
+      const mappedAttrs: MarketplaceAttribute[] = rawItems
+        .filter((a) => {
+          if (typeof a?.name !== 'string' || a.name.trim() === '') return false;
+          const it = (a.input_type || '').trim().toLowerCase();
+          if (it === 'img' || it === 'image') return false;
+          return true;
+        })
         .sort((a, b) => Number(isMandatoryFlag(b?.is_mandatory)) - Number(isMandatoryFlag(a?.is_mandatory)))
         .slice(0, 120)
         .map((a) => {
@@ -1316,9 +1392,11 @@ export class DarazAdapter implements MarketplaceAdapter {
                     ? o.name
                     : typeof o?.enName === 'string' && o.enName.trim()
                       ? o.enName
-                      : typeof o?.label === 'string'
+                      : typeof o?.label === 'string' && o.label.trim()
                         ? o.label
-                        : '';
+                        : typeof o?.value === 'string'
+                          ? o.value
+                          : '';
               const cleanOpt = rawOpt.trim();
               if (!cleanOpt || seenOpts.has(cleanOpt)) continue;
               seenOpts.add(cleanOpt);

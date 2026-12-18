@@ -902,6 +902,19 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
       await verifyProduct(auth, rawBody.product.id);
 
       const safeImages = filterOwnedMediaRefs(rawImages, auth.ownerId);
+      const rawPromoRef =
+        (typeof rawBody.product.attributes?.buyerPromotionImage === 'string' &&
+          rawBody.product.attributes.buyerPromotionImage.trim()) ||
+        (typeof rawBody.product.aiMetadata?.buyerPromotionImage === 'string' &&
+          rawBody.product.aiMetadata.buyerPromotionImage.trim()) ||
+        '';
+      const safePromoRef = rawPromoRef
+        ? filterOwnedMediaRefs([rawPromoRef], auth.ownerId)[0] || ''
+        : '';
+      const imagesToUpload =
+        marketplaceType === 'daraz' && safePromoRef
+          ? [safePromoRef, ...safeImages.filter((u) => u !== safePromoRef)].slice(0, 20)
+          : safeImages;
       const safeProduct: UniversalProduct = {
         ...rawBody.product,
         ownerId: auth.ownerId,
@@ -912,7 +925,7 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
       const adapter = getAdapter(marketplaceType);
       const ctx = { store: authoritativeStore, secrets };
 
-      const imgUpload = await adapter.uploadImages(ctx, safeImages);
+      const imgUpload = await adapter.uploadImages(ctx, imagesToUpload);
       if (!imgUpload.ok) {
         res.status(400).json({
           ok: false,

@@ -31,6 +31,7 @@ import {
   type DangerousGoodsFlag,
 } from '../lib/darazFields';
 import { formatErrorMessage } from '../lib/formatError';
+import { IMAGE_FILE_INPUT_ACCEPT, prepareImageDataUrl } from '../lib/imageUpload';
 import {
   createProductDocument,
   safeLogActivity,
@@ -50,7 +51,7 @@ import type {
 } from '../types/domain';
 import type { WorkspaceTab } from './DashboardView';
 import { ProductVideoUploader } from './ProductVideoUploader';
-import { SecureMediaImage } from './SecureMediaImage';
+import { cacheUploadedMediaPreview, SecureMediaImage } from './SecureMediaImage';
 import { marketplaceLabel, StatusText } from './StatusText';
 
 interface AiProductGeneratorViewProps {
@@ -88,165 +89,7 @@ const CONDITION_OPTIONS = [
   'Used',
 ] as const;
 
-const MAX_UPLOAD_IMAGE_BYTES = 3 * 1024 * 1024;
-const TARGET_COMPRESSED_BYTES = Math.floor(2.7 * 1024 * 1024);
 
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
-    reader.readAsDataURL(file);
-  });
-}
-
-function detectImageMimeFromBytes(
-  bytes: Uint8Array
-): 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif' | null {
-  if (bytes.length < 4) return null;
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return 'image/jpeg';
-  }
-  if (
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) {
-    return 'image/png';
-  }
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return 'image/webp';
-  }
-  if (
-    bytes.length >= 6 &&
-    bytes[0] === 0x47 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x38 &&
-    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
-    bytes[5] === 0x61
-  ) {
-    return 'image/gif';
-  }
-  return null;
-}
-
-function estimateBase64Bytes(dataUrl: string): number {
-  const commaIdx = dataUrl.indexOf(',');
-  if (commaIdx === -1) return 0;
-  const b64 = dataUrl.slice(commaIdx + 1);
-  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
-  return Math.floor((b64.length * 3) / 4) - padding;
-}
-
-function convertImageFileToJpegDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const objectUrl = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const naturalW = img.naturalWidth || img.width;
-        const naturalH = img.naturalHeight || img.height;
-        if (!naturalW || !naturalH) {
-          reject(new Error(`Could not read dimensions of "${file.name}".`));
-          return;
-        }
-        const canvas = document.createElement('canvas');
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Browser canvas is unavailable to process this image.'));
-          return;
-        }
-
-        const attempts = [
-          { maxDim: 2048, quality: 0.9 },
-          { maxDim: 2048, quality: 0.78 },
-          { maxDim: 1600, quality: 0.72 },
-          { maxDim: 1280, quality: 0.65 },
-          { maxDim: 1024, quality: 0.6 },
-          { maxDim: 800, quality: 0.55 },
-        ];
-
-        for (const { maxDim, quality } of attempts) {
-          const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
-          canvas.width = Math.max(1, Math.round(naturalW * scale));
-          canvas.height = Math.max(1, Math.round(naturalH * scale));
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          const dataUrl = canvas.toDataURL('image/jpeg', quality);
-          if (
-            dataUrl.startsWith('data:image/jpeg;base64,') &&
-            estimateBase64Bytes(dataUrl) <= TARGET_COMPRESSED_BYTES
-          ) {
-            resolve(dataUrl);
-            return;
-          }
-        }
-
-        reject(
-          new Error(
-            `"${file.name}" is still too large after compression. Please upload an image under 3 MB for Daraz compatibility.`
-          )
-        );
-      } catch {
-        reject(new Error(`Failed to process "${file.name}".`));
-      } finally {
-        URL.revokeObjectURL(objectUrl);
-      }
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(objectUrl);
-      reject(
-        new Error(
-          `"${file.name}" is not a supported image. Please upload a JPEG, PNG, WebP, or GIF image.`
-        )
-      );
-    };
-    img.src = objectUrl;
-  });
-}
-
-async function prepareImageDataUrl(file: File): Promise<string> {
-  if (file.size === 0) {
-    throw new Error(`"${file.name}" is empty.`);
-  }
-  if (file.type === 'image/svg+xml') {
-    throw new Error('SVG files are not supported. Please upload a JPEG, PNG, WebP, or GIF image.');
-  }
-
-  const headerBytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
-  const detectedMime = detectImageMimeFromBytes(headerBytes);
-
-  if (
-    (detectedMime === 'image/jpeg' || detectedMime === 'image/png') &&
-    file.size <= MAX_UPLOAD_IMAGE_BYTES
-  ) {
-    const rawDataUrl = await readFileAsDataUrl(file);
-    const commaIdx = rawDataUrl.indexOf(',');
-    if (commaIdx !== -1) {
-      return `data:${detectedMime};base64,${rawDataUrl.slice(commaIdx + 1)}`;
-    }
-  }
-
-  return convertImageFileToJpegDataUrl(file);
-}
 
 function generateAutoSku(): string {
   return `SKU-${Date.now().toString(36).toUpperCase()}`;
@@ -295,6 +138,8 @@ export function AiProductGeneratorView({
   const [uploadingVideo, setUploadingVideo] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [promoUploadError, setPromoUploadError] = useState<string | null>(null);
+  const [promoImageFailed, setPromoImageFailed] = useState(false);
 
   // Core Catalog / Pricing / Inventory / Daraz Fields
   const [sku, setSku] = useState('');
@@ -390,6 +235,8 @@ export function AiProductGeneratorView({
     setActiveProductId(product.id);
     setError(null);
     setUploadError(null);
+    setPromoUploadError(null);
+    setPromoImageFailed(false);
     setSavedNotice(null);
     setAdditionalSuggestion('');
     setRefineSummary('');
@@ -425,7 +272,11 @@ export function AiProductGeneratorView({
     setHeight(product.dimensions?.height ? String(product.dimensions.height) : '');
     setProductVolume(String(attrs.productVolume ?? meta?.productVolume ?? '').trim());
     setDangerousGoods(normalizeDangerousGoods(attrs.dangerousGoods ?? meta?.dangerousGoods ?? 'None'));
-    setBuyerPromotionImage(String(attrs.buyerPromotionImage ?? meta?.buyerPromotionImage ?? '').trim());
+    const loadedPromo =
+      (typeof attrs.buyerPromotionImage === 'string' && attrs.buyerPromotionImage.trim()) ||
+      (typeof meta?.buyerPromotionImage === 'string' && meta.buyerPromotionImage.trim()) ||
+      '';
+    setBuyerPromotionImage(loadedPromo);
     setVideoUrl(String(attrs.videoUrl ?? meta?.videoUrl ?? '').trim());
     setWebSources(Array.isArray(meta?.webSources) ? meta.webSources : []);
     setModelUsed(meta?.modelUsed || '');
@@ -565,6 +416,8 @@ export function AiProductGeneratorView({
     setRefineError(null);
     setError(null);
     setUploadError(null);
+    setPromoUploadError(null);
+    setPromoImageFailed(false);
     setSavedNotice(null);
   };
 
@@ -738,6 +591,7 @@ export function AiProductGeneratorView({
             method: 'POST',
             body: { dataUrl },
           });
+          cacheUploadedMediaPreview(res.url, dataUrl);
           nextUrls.push(res.url);
         } catch (fileErr) {
           if (!firstFailure) {
@@ -771,6 +625,8 @@ export function AiProductGeneratorView({
   const handlePromoImageUpload = async (file: File | null) => {
     if (!file || uploadingPromo) return;
     setUploadingPromo(true);
+    setPromoUploadError(null);
+    setPromoImageFailed(false);
     setUploadError(null);
     setError(null);
     try {
@@ -779,10 +635,11 @@ export function AiProductGeneratorView({
         method: 'POST',
         body: { dataUrl },
       });
+      cacheUploadedMediaPreview(res.url, dataUrl);
       setBuyerPromotionImage(res.url);
     } catch (err) {
       const msg = formatErrorMessage(err, `Failed to upload "${file.name}".`);
-      setUploadError(msg);
+      setPromoUploadError(msg);
       setError(msg);
     } finally {
       setUploadingPromo(false);
@@ -1839,7 +1696,7 @@ export function AiProductGeneratorView({
             >
               <input
                 type="file"
-                accept="image/jpeg,image/png,image/webp,image/gif,.jpg,.jpeg,.jfif,.png,.webp,.gif,.avif"
+                accept={IMAGE_FILE_INPUT_ACCEPT}
                 multiple
                 disabled={uploading || analyzing || imageUrls.length >= 6}
                 onChange={(e) => {
@@ -1937,16 +1794,16 @@ export function AiProductGeneratorView({
             )}
 
             {/* Buyer Promotion Image Picker */}
-            <div className="pt-2 border-t border-slate-100 space-y-2">
-              <div className="flex items-center justify-between gap-2">
+            <div className="pt-2.5 border-t border-slate-100 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-medium text-slate-700">
                   Buyer Promotion Image (Optional)
                 </span>
                 <div className="flex items-center gap-2">
-                  <label className="text-xs font-medium text-blue-600 hover:underline cursor-pointer">
+                  <label className="relative inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 cursor-pointer">
                     <input
                       type="file"
-                      accept="image/jpeg,image/png,image/webp,image/gif,.jpg,.jpeg,.png,.webp,.gif"
+                      accept={IMAGE_FILE_INPUT_ACCEPT}
                       disabled={uploadingPromo}
                       onChange={(e) => {
                         const file = e.target.files?.[0] || null;
@@ -1955,12 +1812,26 @@ export function AiProductGeneratorView({
                       }}
                       className="sr-only"
                     />
-                    {uploadingPromo ? 'Uploading...' : 'Upload Dedicated Image'}
+                    {uploadingPromo ? (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>Uploading...</span>
+                      </>
+                    ) : (
+                      <>
+                        <ImagePlus className="w-3 h-3" />
+                        <span>{buyerPromotionImage ? 'Replace Image' : 'Upload Dedicated Image'}</span>
+                      </>
+                    )}
                   </label>
                   {buyerPromotionImage && (
                     <button
                       type="button"
-                      onClick={() => setBuyerPromotionImage('')}
+                      onClick={() => {
+                        setBuyerPromotionImage('');
+                        setPromoUploadError(null);
+                        setPromoImageFailed(false);
+                      }}
                       className="text-xs text-slate-500 hover:text-red-600 cursor-pointer"
                     >
                       Clear
@@ -1968,42 +1839,86 @@ export function AiProductGeneratorView({
                   )}
                 </div>
               </div>
-              <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                {imageUrls.map((url, idx) => {
-                  const selected = buyerPromotionImage === url;
-                  return (
-                    <button
-                      key={`promo-${url}-${idx}`}
-                      type="button"
-                      onClick={() => setBuyerPromotionImage(selected ? '' : url)}
-                      title={`Select Image #${idx + 1} as Buyer Promotion Image`}
-                      className={`w-12 h-12 rounded-md border overflow-hidden shrink-0 cursor-pointer ${
-                        selected ? 'border-blue-600 ring-2 ring-blue-500/40' : 'border-slate-200'
-                      }`}
-                    >
-                      <SecureMediaImage
-                        src={url}
-                        alt={`Promo option ${idx + 1}`}
-                        className="w-full h-full object-cover"
-                      />
-                    </button>
-                  );
-                })}
-                {buyerPromotionImage && !imageUrls.includes(buyerPromotionImage) && (
-                  <div className="w-12 h-12 rounded-md border border-blue-600 ring-2 ring-blue-500/40 overflow-hidden shrink-0">
+
+              {promoUploadError && (
+                <div className="p-2 bg-red-50 border border-red-200 rounded-md text-xs text-red-800 flex items-start gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{promoUploadError}</span>
+                </div>
+              )}
+
+              {buyerPromotionImage ? (
+                <div className="flex items-center gap-3 p-2 bg-slate-50 border border-blue-200 rounded-lg">
+                  <div className="relative w-16 h-16 rounded-md border border-blue-600 overflow-hidden bg-white shrink-0">
                     <SecureMediaImage
                       src={buyerPromotionImage}
-                      alt="Dedicated buyer promotion image"
+                      alt="Selected buyer promotion image"
                       className="w-full h-full object-cover"
+                      onLoadStatusChange={(status) => setPromoImageFailed(status === 'error')}
                     />
+                    <span className="absolute bottom-0 inset-x-0 bg-blue-600/90 text-white text-[9px] font-medium text-center py-0.5">
+                      Promo
+                    </span>
                   </div>
-                )}
-                {imageUrls.length === 0 && !buyerPromotionImage && (
-                  <span className="text-[11px] text-slate-400">
-                    Upload product images above to choose one, or upload a separate promotional photo.
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="text-xs font-medium text-slate-900">
+                      {imageUrls.includes(buyerPromotionImage)
+                        ? `Using Product Image #${imageUrls.indexOf(buyerPromotionImage) + 1}`
+                        : 'Dedicated promo image uploaded'}
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      {promoImageFailed
+                        ? 'Preview could not be loaded from server storage. Click Replace Image to re-upload.'
+                        : 'Shown as the storefront promotional/cover photo when published to Daraz.'}
+                    </p>
+                  </div>
+                </div>
+              ) : null}
+
+              {imageUrls.length > 0 ? (
+                <div className="space-y-1">
+                  <div className="text-[11px] text-slate-500">
+                    Or pick from your uploaded product images:
+                  </div>
+                  <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                    {imageUrls.map((url, idx) => {
+                      const selected = buyerPromotionImage === url;
+                      return (
+                        <button
+                          key={`promo-${url}-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            setPromoUploadError(null);
+                            setPromoImageFailed(false);
+                            setBuyerPromotionImage(selected ? '' : url);
+                          }}
+                          title={`Select Image #${idx + 1} as Buyer Promotion Image`}
+                          className={`relative w-12 h-12 rounded-md border overflow-hidden shrink-0 cursor-pointer ${
+                            selected ? 'border-blue-600 ring-2 ring-blue-500/40' : 'border-slate-200'
+                          }`}
+                        >
+                          <SecureMediaImage
+                            src={url}
+                            alt={`Promo option ${idx + 1}`}
+                            className="w-full h-full object-cover"
+                          />
+                          {selected && (
+                            <span className="absolute bottom-0 inset-x-0 bg-blue-600/90 text-white text-[8px] font-medium text-center py-0.5">
+                              Promo
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                !buyerPromotionImage && (
+                  <span className="block text-[11px] text-slate-400">
+                    Upload product images above to choose one, or upload a separate promotional photo (JPEG/PNG).
                   </span>
-                )}
-              </div>
+                )
+              )}
             </div>
           </div>
 
@@ -2840,10 +2755,14 @@ export function AiProductGeneratorView({
                     {/* Preview Gallery */}
                     <div className="md:col-span-5 space-y-2.5">
                       <div className="aspect-square rounded-lg border border-slate-200 bg-slate-50 overflow-hidden flex items-center justify-center">
-                        {imageUrls[previewImageIdx] ? (
+                        {imageUrls[previewImageIdx] || buyerPromotionImage ? (
                           <SecureMediaImage
-                            src={imageUrls[previewImageIdx]}
-                            alt={imageAltTexts[previewImageIdx] || previewTitle}
+                            src={imageUrls[previewImageIdx] || buyerPromotionImage}
+                            alt={
+                              imageUrls[previewImageIdx]
+                                ? imageAltTexts[previewImageIdx] || previewTitle
+                                : 'Buyer promotion image'
+                            }
                             className="w-full h-full object-contain"
                           />
                         ) : (
@@ -2883,6 +2802,26 @@ export function AiProductGeneratorView({
                             </p>
                           )}
                         </>
+                      )}
+
+                      {buyerPromotionImage && (
+                        <div className="flex items-center gap-2.5 p-2 rounded-lg border border-blue-200 bg-blue-50/40">
+                          <div className="w-11 h-11 rounded overflow-hidden border border-blue-400 bg-white shrink-0">
+                            <SecureMediaImage
+                              src={buyerPromotionImage}
+                              alt="Buyer promotion image preview"
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                          <div className="min-w-0 text-[11px] text-slate-600">
+                            <div className="font-medium text-slate-900">Buyer Promotion Image</div>
+                            <div className="truncate">
+                              {imageUrls.includes(buyerPromotionImage)
+                                ? `Selected from Image #${imageUrls.indexOf(buyerPromotionImage) + 1}`
+                                : 'Dedicated uploaded photo'}
+                            </div>
+                          </div>
+                        </div>
                       )}
                     </div>
 

@@ -29,10 +29,12 @@ import {
   executeWithGeminiFallback,
   extractInteractionText,
   extractListingFieldsFromAiResponse,
+  getGeminiModelCooldownRemainingMs,
   getGeminiModelOrder,
   mapAiAttributeValuesToSpecs,
   parseCombinedDimensionsCm,
   parseDimensionCm,
+  parseGeminiRetryDelayMs,
   parseWeightKg,
   resetGeminiModelCooldownsForTesting,
   resolveSelectedCategoryCandidate,
@@ -52,7 +54,7 @@ import {
 } from '../server/services/mediaStorage.ts';
 import { buildDarazCreateProductXml } from '../server/adapters/DarazAdapter.ts';
 import { buildApiUrl, resolveApiBaseUrl } from '../src/lib/apiBaseUrl.ts';
-import { isValidProductVideoRef } from '../src/lib/darazFields.ts';
+import { extractDarazProductFields, isValidProductVideoRef } from '../src/lib/darazFields.ts';
 
 const VALID_PNG_BYTES = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -691,6 +693,165 @@ describe('Frontend API base URL resolution and Gemini JSON parsing', () => {
     assert.equal(third.modelUsed, GEMINI_PRIMARY_MODEL);
     assert.deepEqual(called, [GEMINI_PRIMARY_MODEL]);
     resetGeminiModelCooldownsForTesting();
+  });
+
+  it('probes gemini-4-hydrogen immediately when 3.5-flash-lite hits 429, throws clean dual-429, and never retries auth errors', async () => {
+    resetGeminiModelCooldownsForTesting();
+    let now = 2_000_000;
+
+    // Put primary in cooldown (60s)
+    await executeWithGeminiFallback(
+      async (model) => {
+        if (model === GEMINI_PRIMARY_MODEL) {
+          throw new Error('{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 60s."}}');
+        }
+        return 'fallback-ok';
+      },
+      () => now
+    );
+    assert.equal(getGeminiModelOrder(now)[0], GEMINI_FALLBACK_MODEL);
+
+    // 10s later, fallback hits 429 while primary has recovered -> probes primary and clears its cooldown
+    now += 10_000;
+    const probed: string[] = [];
+    const recovered = await executeWithGeminiFallback(
+      async (model) => {
+        probed.push(model);
+        if (model === GEMINI_FALLBACK_MODEL) {
+          throw new Error('{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 30s."}}');
+        }
+        return 'primary-recovered';
+      },
+      () => now
+    );
+    assert.equal(recovered.modelUsed, GEMINI_PRIMARY_MODEL);
+    assert.deepEqual(probed, [GEMINI_FALLBACK_MODEL, GEMINI_PRIMARY_MODEL]);
+    assert.equal(getGeminiModelCooldownRemainingMs(GEMINI_PRIMARY_MODEL, now), 0);
+    assert.equal(getGeminiModelOrder(now)[0], GEMINI_PRIMARY_MODEL);
+
+    // When both models hit 429, throws clear 429 RESOURCE_EXHAUSTED with soonest retry wait
+    resetGeminiModelCooldownsForTesting();
+    await assert.rejects(
+      () =>
+        executeWithGeminiFallback(
+          async (model) => {
+            if (model === GEMINI_PRIMARY_MODEL) {
+              throw new Error('{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 42s."}}');
+            }
+            throw new Error('{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 18s."}}');
+          },
+          () => now
+        ),
+      /429 RESOURCE_EXHAUSTED.*Please retry in 18s\./i
+    );
+
+    // Auth errors (401/API_KEY_INVALID) must immediately throw without cooldown or calling fallback
+    resetGeminiModelCooldownsForTesting();
+    const authCalled: string[] = [];
+    await assert.rejects(
+      () =>
+        executeWithGeminiFallback(
+          async (model) => {
+            authCalled.push(model);
+            const err = new Error('API_KEY_INVALID') as Error & { status?: number };
+            err.status = 401;
+            throw err;
+          },
+          () => now
+        ),
+      /API_KEY_INVALID/
+    );
+    assert.deepEqual(authCalled, [GEMINI_PRIMARY_MODEL]);
+    assert.equal(getGeminiModelCooldownRemainingMs(GEMINI_PRIMARY_MODEL, now), 0);
+    resetGeminiModelCooldownsForTesting();
+  });
+
+  it('parses Retry-After headers, retry_after JSON, and clamps short delays to 5s', () => {
+    const now = 1_700_000_000_000;
+    const h = new Headers({ 'Retry-After': '12' });
+    assert.equal(parseGeminiRetryDelayMs({ headers: h }, now), 12_000);
+    assert.equal(parseGeminiRetryDelayMs({ response: { headers: { 'retry-after': '2' } } }, now), 5_000);
+    const futureDate = new Date(now + 25_000).toUTCString();
+    assert.equal(parseGeminiRetryDelayMs({ headers: { 'Retry-After': futureDate } }, now), 25_000);
+    assert.equal(parseGeminiRetryDelayMs(new Error('{"retry_after": 15}'), now), 15_000);
+    assert.equal(parseGeminiRetryDelayMs(new Error('Please retry in 1s.'), now), 5_000);
+  });
+
+  it('maps boolean/negation shorthand, attributeName/option aliases, and Urdu non-ASCII select values', () => {
+    const mapped = mapAiAttributeValuesToSpecs(
+      [
+        { name: 'has_mic', label: 'Built-in Mic', required: false, inputType: 'select', options: ['Yes', 'No'] },
+        { name: 'is_foldable', label: 'Foldable', required: false, inputType: 'select', options: ['Yes', 'No'] },
+        { name: 'warranty_type', label: 'Warranty', required: true, inputType: 'select', options: ['No Warranty', 'Seller Warranty'] },
+        { name: 'fabric_ur', label: 'Fabric Urdu', required: false, inputType: 'select', options: ['خالص کاٹن', 'پولیسٹر'] },
+      ],
+      [
+        { attributeName: 'has_mic', option: 'true' },
+        { attributeName: 'is_foldable', option: 'false' },
+        { attribute_name: 'warranty_type', selected_value: 'None' },
+        { attributeName: 'fabric_ur', value: 'خالص  کاٹن' },
+      ]
+    );
+    assert.equal(mapped.has_mic, 'Yes');
+    assert.equal(mapped.is_foldable, 'No');
+    assert.equal(mapped.warranty_type, 'No Warranty');
+    assert.equal(mapped.fabric_ur, 'خالص کاٹن');
+  });
+
+  it('extractDarazProductFields falls back past empty-string buyerPromotionImage to aiMetadata then images[0]', () => {
+    const fromMeta = extractDarazProductFields({
+      id: 'p1',
+      ownerId: 'u1',
+      name: 'Shirt',
+      description: 'Desc',
+      price: 500,
+      currency: 'PKR',
+      sku: 'S-1',
+      brand: 'No Brand',
+      category: 'Fashion',
+      stockQuantity: 10,
+      images: ['/api/media/u1/main.jpg'],
+      attributes: { buyerPromotionImage: '   ' },
+      aiMetadata: {
+        keyFeatures: [],
+        searchKeywords: [],
+        highlights: [],
+        suggestedCategory: '',
+        missingInfoQuestions: [],
+        missingInfoConfirmed: true,
+        buyerPromotionImage: '/api/media/u1/promo.jpg',
+      },
+      createdAt: '',
+      updatedAt: '',
+    });
+    assert.equal(fromMeta.buyerPromotionImage, '/api/media/u1/promo.jpg');
+
+    const fromMain = extractDarazProductFields({
+      id: 'p2',
+      ownerId: 'u1',
+      name: 'Shirt',
+      description: 'Desc',
+      price: 500,
+      currency: 'PKR',
+      sku: 'S-2',
+      brand: 'No Brand',
+      category: 'Fashion',
+      stockQuantity: 10,
+      images: ['  /api/media/u1/main.jpg  '],
+      attributes: { buyerPromotionImage: '' },
+      aiMetadata: {
+        keyFeatures: [],
+        searchKeywords: [],
+        highlights: [],
+        suggestedCategory: '',
+        missingInfoQuestions: [],
+        missingInfoConfirmed: true,
+        buyerPromotionImage: '',
+      },
+      createdAt: '',
+      updatedAt: '',
+    });
+    assert.equal(fromMain.buyerPromotionImage, '/api/media/u1/main.jpg');
   });
 
   it('formats Firestore and Gemini JSON errors into readable messages while preserving causes', () => {

@@ -100,15 +100,25 @@ export function extractDarazProductFields(product: UniversalProduct): DarazListi
       : Number(meta?.specialPrice || 0);
   const unit = product.dimensions?.unit || 'cm';
 
+  const firstNonEmpty = (...values: unknown[]): string => {
+    for (const v of values) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
+  };
+  const images = Array.isArray(product.images)
+    ? product.images.map((u) => (typeof u === 'string' ? u.trim() : '')).filter(Boolean)
+    : [];
+
   return {
     title: product.name || '',
-    urduName: String(attrs.urduName ?? meta?.urduName ?? '').trim(),
+    urduName: firstNonEmpty(attrs.urduName, meta?.urduName),
     brand: (product.brand || '').trim(),
     price: Number(product.price) || 0,
     specialPrice: Number.isFinite(rawSpecial) && rawSpecial > 0 ? rawSpecial : 0,
     stock: Math.max(0, Math.floor(Number(product.stockQuantity) || 0)),
     sellerSku: (product.sku || '').trim(),
-    productVolume: String(attrs.productVolume ?? meta?.productVolume ?? '').trim(),
+    productVolume: firstNonEmpty(attrs.productVolume, meta?.productVolume),
     description: (product.description || '').trim(),
     highlights: Array.isArray(meta?.highlights) ? meta.highlights.filter(Boolean) : [],
     packageWeight: Math.max(0, Number(product.weight) || 0),
@@ -116,12 +126,16 @@ export function extractDarazProductFields(product: UniversalProduct): DarazListi
     packageWidth: Math.max(0, toCm(product.dimensions?.width, unit)),
     packageHeight: Math.max(0, toCm(product.dimensions?.height, unit)),
     dimensionUnit: 'cm',
-    dangerousGoods: normalizeDangerousGoods(attrs.dangerousGoods ?? meta?.dangerousGoods ?? 'None'),
-    buyerPromotionImage: String(
-      attrs.buyerPromotionImage ?? meta?.buyerPromotionImage ?? product.images?.[0] ?? ''
-    ).trim(),
-    videoUrl: String(attrs.videoUrl ?? meta?.videoUrl ?? '').trim(),
-    images: Array.isArray(product.images) ? product.images.filter(Boolean) : [],
+    dangerousGoods: normalizeDangerousGoods(
+      firstNonEmpty(attrs.dangerousGoods, meta?.dangerousGoods) || 'None'
+    ),
+    buyerPromotionImage: firstNonEmpty(
+      attrs.buyerPromotionImage,
+      meta?.buyerPromotionImage,
+      images[0]
+    ),
+    videoUrl: firstNonEmpty(attrs.videoUrl, meta?.videoUrl),
+    images,
   };
 }
 

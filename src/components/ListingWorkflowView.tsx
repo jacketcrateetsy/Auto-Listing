@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Eye,
   Globe,
+  ImagePlus,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -30,6 +31,7 @@ import {
   type DangerousGoodsFlag,
 } from '../lib/darazFields';
 import { formatErrorMessage } from '../lib/formatError';
+import { IMAGE_FILE_INPUT_ACCEPT, prepareImageDataUrl } from '../lib/imageUpload';
 import {
   clearOwnedCollection,
   createListingDocument,
@@ -50,7 +52,7 @@ import type {
   UniversalProduct,
 } from '../types/domain';
 import { ProductVideoUploader } from './ProductVideoUploader';
-import { SecureMediaImage } from './SecureMediaImage';
+import { SecureMediaImage, cacheUploadedMediaPreview } from './SecureMediaImage';
 import { marketplaceLabel, StatusText } from './StatusText';
 
 interface ListingWorkflowViewProps {
@@ -118,6 +120,17 @@ function isVideoAttr(attrName: string): boolean {
 
 function isSafeHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test((url || '').trim());
+}
+
+const PLACEHOLDER_ATTR_RE =
+  /^(?:null|undefined|n\/a|na|unknown|not available|not applicable|not specified|not known|not provided|not found|tbd|todo|-+|—+|\?+)$/i;
+
+function isPlaceholderAttrValue(val: unknown): boolean {
+  if (val === undefined || val === null) return false;
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  return PLACEHOLDER_ATTR_RE.test(trimmed);
 }
 
 function stripInternalAttributes(
@@ -337,6 +350,9 @@ export function ListingWorkflowView({
   const [loadingCategories, setLoadingCategories] = useState(false);
   const [loadingAttributes, setLoadingAttributes] = useState(false);
   const [uploadingVideo, setUploadingVideo] = useState(false);
+  const [uploadingPromo, setUploadingPromo] = useState(false);
+  const [promoUploadError, setPromoUploadError] = useState<string | null>(null);
+  const [promoImageFailed, setPromoImageFailed] = useState(false);
   const [aiPicking, setAiPicking] = useState(false);
   const [aiFilling, setAiFilling] = useState(false);
   const [aiNote, setAiNote] = useState('');
@@ -366,9 +382,15 @@ export function ListingWorkflowView({
   // Race-condition & duplicate-fetch guards
   const runIdRef = useRef(0);
   const autoMappedKeyRef = useRef('');
+  const activeAutoMapKeyRef = useRef('');
+  const autoFillRestoredRef = useRef(false);
+  const restoredSnapRef = useRef<EditableFieldSnapshot | null>(null);
   const skipNextAttrFetchRef = useRef('');
   const mappedCategoryIdRef = useRef('');
+  const mappedCategoryNameRef = useRef('');
   const mappedAttributesRef = useRef(mappedAttributes);
+  const selectedProductIdRef = useRef(selectedProductId);
+  const aiFillingRef = useRef(false);
   const userClearedStoreRef = useRef(false);
   const lastSearchedQueryRef = useRef('');
   const editingListingRef = useRef<MarketplaceListing | null>(null);
@@ -379,7 +401,15 @@ export function ListingWorkflowView({
   storesRef.current = stores;
   listingsRef.current = listings;
   mappedCategoryIdRef.current = mappedCategoryId;
+  mappedCategoryNameRef.current = mappedCategoryName;
   mappedAttributesRef.current = mappedAttributes;
+  selectedProductIdRef.current = selectedProductId;
+  aiFillingRef.current = aiFilling;
+
+  const setMappedCategoryIdSync = (id: string) => {
+    mappedCategoryIdRef.current = id;
+    setMappedCategoryId(id);
+  };
 
   useEffect(() => {
     if (initialProductId) {
@@ -459,6 +489,8 @@ export function ListingWorkflowView({
     setPackageHeight(snap.packageHeight);
     setDangerousGoods(snap.dangerousGoods);
     setBuyerPromotionImage(snap.buyerPromotionImage);
+    setPromoUploadError(null);
+    setPromoImageFailed(false);
     setVideoUrl(snap.videoUrl);
   };
 
@@ -484,6 +516,9 @@ export function ListingWorkflowView({
 
   const beginWorkflowRun = () => {
     const runId = ++runIdRef.current;
+    activeAutoMapKeyRef.current = '';
+    autoFillRestoredRef.current = false;
+    restoredSnapRef.current = null;
     setLoadingCategories(false);
     setAiPicking(false);
     setLoadingAttributes(false);
@@ -579,8 +614,19 @@ export function ListingWorkflowView({
       .slice(0, 100);
 
     try {
+      const attrByName = new Map(fetchedAttrs.map((a) => [a.name, a]));
       const sanitizedProdAttrs = sanitizeScalarRecord(product.attributes || {}, 80, 1000);
-      const sanitizedExisting = sanitizeScalarRecord(stripInternalAttributes(snapshotMapped), 120, 1000);
+      const rawExisting = sanitizeScalarRecord(stripInternalAttributes(snapshotMapped), 120, 1000);
+      const sanitizedExisting: Record<string, string | number | boolean> = {};
+      for (const [k, v] of Object.entries(rawExisting)) {
+        const spec = attrByName.get(k);
+        if (spec?.inputType === 'select' && Array.isArray(spec.options) && spec.options.length > 0) {
+          if (!spec.options.includes(String(v))) continue;
+        } else if (isPlaceholderAttrValue(v)) {
+          continue;
+        }
+        sanitizedExisting[k] = v;
+      }
       const snapWeight = Number(snapshot.packageWeight);
       const snapLength = Number(snapshot.packageLength);
       const snapWidth = Number(snapshot.packageWidth);
@@ -669,7 +715,15 @@ export function ListingWorkflowView({
 
       // Fill blank/zero editable Daraz fields without clobbering existing user values
       const nextUrdu = !snapshot.urduName.trim() && lf.urduName?.trim() ? lf.urduName.trim() : snapshot.urduName;
-      const nextBrand = !snapshot.brand.trim() && lf.brand?.trim() ? lf.brand.trim() : snapshot.brand;
+      const trimmedSnapBrand = snapshot.brand.trim();
+      const brandIsDefault = !trimmedSnapBrand || /^no brand$/i.test(trimmedSnapBrand);
+      const lfBrand = lf.brand?.trim() || '';
+      const nextBrand =
+        brandIsDefault && lfBrand && !isPlaceholderAttrValue(lfBrand) && !/^no brand$/i.test(lfBrand)
+          ? lfBrand
+          : !trimmedSnapBrand && lfBrand && !isPlaceholderAttrValue(lfBrand)
+            ? lfBrand
+            : snapshot.brand;
       const nextDesc = !snapshot.description.trim() && lf.description?.trim() ? lf.description.trim() : snapshot.description;
       const nextHighlights =
         !snapshot.highlightsText.trim() && Array.isArray(lf.highlights) && lf.highlights.length > 0
@@ -725,15 +779,18 @@ export function ListingWorkflowView({
       if (nextSku !== snapshot.sellerSku) setSellerSku(nextSku);
       if (nextDangerous !== snapshot.dangerousGoods) setDangerousGoods(nextDangerous);
 
-      const attrByName = new Map(fetchedAttrs.map((a) => [a.name, a]));
       const mergeAiMapped = (
         prev: Record<string, string | number | boolean>
       ): Record<string, string | number | boolean> => {
         const merged = { ...prev };
         for (const [k, aiVal] of Object.entries(aiMapped)) {
           const cur = prev[k];
-          const curEmpty = cur === undefined || cur === null || String(cur).trim() === '';
           const spec = attrByName.get(k);
+          const curEmpty =
+            cur === undefined ||
+            cur === null ||
+            String(cur).trim() === '' ||
+            (spec?.inputType !== 'select' && isPlaceholderAttrValue(cur));
           const curInvalidSelect =
             !curEmpty &&
             spec?.inputType === 'select' &&
@@ -774,11 +831,16 @@ export function ListingWorkflowView({
       }
 
       const finalMapped = mergeAiMapped(snapshotMapped);
-      const isPopulated = (val: unknown): boolean =>
-        val !== undefined && val !== null && String(val).trim() !== '';
-      const totalFilledAttrs = targetAttrsForAi.filter((a) => isPopulated(finalMapped[a.name])).length;
+      const isPopulated = (attr: MarketplaceAttribute, val: unknown): boolean => {
+        if (val === undefined || val === null || String(val).trim() === '') return false;
+        if (attr.inputType === 'select' && Array.isArray(attr.options) && attr.options.length > 0) {
+          return attr.options.includes(String(val));
+        }
+        return !isPlaceholderAttrValue(val);
+      };
+      const totalFilledAttrs = targetAttrsForAi.filter((a) => isPopulated(a, finalMapped[a.name])).length;
       const missingRequiredLabels = targetAttrsForAi
-        .filter((a) => a.required && !isPopulated(finalMapped[a.name]))
+        .filter((a) => a.required && !isPopulated(a, finalMapped[a.name]))
         .map((a) => a.label);
       const shippingReadyCount = [nextWeight, nextLength, nextWidth, nextHeight].filter(
         (v) => Number(v) > 0
@@ -881,6 +943,7 @@ export function ListingWorkflowView({
     const snapshot = opts?.snapshot || getCurrentSnapshot();
     const baseMapped = opts?.mapped || mappedAttributesRef.current;
     const runId = beginWorkflowRun();
+    activeAutoMapKeyRef.current = `${product.id}:${store.id}`;
 
     setAiPicking(true);
     setFeedback(null);
@@ -953,7 +1016,7 @@ export function ListingWorkflowView({
         } catch (err) {
           if (runId !== runIdRef.current) return;
           autoMappedKeyRef.current = '';
-          setMappedCategoryId('');
+          setMappedCategoryIdSync('');
           setMappedCategoryName('');
           setAttributes([]);
           const message = `AI category selection failed: ${formatErrorMessage(err, 'Select a category manually from the dropdown below.')}`;
@@ -965,7 +1028,7 @@ export function ListingWorkflowView({
 
       if (!picked) {
         autoMappedKeyRef.current = '';
-        setMappedCategoryId('');
+        setMappedCategoryIdSync('');
         setMappedCategoryName('');
         setAttributes([]);
         const message = 'AI could not match an exact category from the dropdown. Please choose one manually.';
@@ -979,7 +1042,7 @@ export function ListingWorkflowView({
       setCategories(ensureCategoryInList(cats, pickedId, pickedName, picked.path));
       skipNextAttrFetchRef.current =
         String(mappedCategoryIdRef.current) !== pickedId ? `${store.id}:${pickedId}` : '';
-      setMappedCategoryId(pickedId);
+      setMappedCategoryIdSync(pickedId);
       setMappedCategoryName(pickedName);
       const broadenedNote =
         !opts?.useExistingCategories && titleToSearch && matchedQuery.toLowerCase() !== titleToSearch.toLowerCase()
@@ -1001,6 +1064,7 @@ export function ListingWorkflowView({
       setFeedback({ tone: 'error', message });
     } finally {
       if (runId === runIdRef.current) {
+        activeAutoMapKeyRef.current = '';
         setLoadingCategories(false);
         setAiPicking(false);
       }
@@ -1040,10 +1104,12 @@ export function ListingWorkflowView({
           : []
       );
       autoMappedKeyRef.current = '';
+      autoFillRestoredRef.current = false;
+      restoredSnapRef.current = null;
       skipNextAttrFetchRef.current = '';
       setCategories([]);
       setAttributes([]);
-      setMappedCategoryId('');
+      setMappedCategoryIdSync('');
       setMappedCategoryName('');
       setCategoryStatus(null);
       setAttributeStatus(null);
@@ -1052,10 +1118,12 @@ export function ListingWorkflowView({
 
     if (!user || !store) {
       autoMappedKeyRef.current = '';
+      autoFillRestoredRef.current = false;
+      restoredSnapRef.current = null;
       skipNextAttrFetchRef.current = '';
       setCategories([]);
       setAttributes([]);
-      setMappedCategoryId('');
+      setMappedCategoryIdSync('');
       setMappedCategoryName('');
       setCategoryStatus(null);
       setAttributeStatus(null);
@@ -1068,7 +1136,7 @@ export function ListingWorkflowView({
       autoMappedKeyRef.current = '';
       skipNextAttrFetchRef.current = '';
       setLoadingCategories(true);
-      setMappedCategoryId('');
+      setMappedCategoryIdSync('');
       setMappedCategoryName('');
       setAttributes([]);
       setCategoryQuery('');
@@ -1136,7 +1204,7 @@ export function ListingWorkflowView({
       const catId = String(restoredListing.mappedCategoryId || '').trim();
       const catName = restoredListing.mappedCategoryName || '';
       skipNextAttrFetchRef.current = '';
-      setMappedCategoryId(catId);
+      setMappedCategoryIdSync(catId);
       setMappedCategoryName(catName);
       setCategoryStatus(null);
       setAttributeStatus(null);
@@ -1151,6 +1219,8 @@ export function ListingWorkflowView({
 
       if (!catId) {
         autoMappedKeyRef.current = `${product.id}:${store.id}`;
+        autoFillRestoredRef.current = false;
+        restoredSnapRef.current = null;
         void handleAiPickCategoryAndFill({
           store,
           product,
@@ -1162,6 +1232,18 @@ export function ListingWorkflowView({
       }
 
       const runId = beginWorkflowRun();
+      const hasNonBrandAttrs = Object.entries(restoredMapped).some(
+        ([k, v]) =>
+          k.toLowerCase() !== 'brand' &&
+          v !== undefined &&
+          v !== null &&
+          String(v).trim() !== '' &&
+          !isPlaceholderAttrValue(v)
+      );
+      if (!liveExisting && !hasNonBrandAttrs) {
+        autoFillRestoredRef.current = true;
+        restoredSnapRef.current = restoredSnap;
+      }
       const searchSeed = (catName || restoredSnap.listingTitle || product.name || '').trim().slice(0, 120);
       setCategoryQuery(searchSeed);
       lastSearchedQueryRef.current = searchSeed;
@@ -1191,19 +1273,25 @@ export function ListingWorkflowView({
     }
 
     // Fresh (product, store) mapping
+    const pairKey = `${product.id}:${store.id}`;
+    if (activeAutoMapKeyRef.current === pairKey && autoMappedKeyRef.current === pairKey) {
+      return;
+    }
+
+    autoFillRestoredRef.current = false;
+    restoredSnapRef.current = null;
     applySnapshot(baseSnap);
     const freshMapped = stripInternalAttributes(product.attributes);
     if (baseSnap.brand.trim()) freshMapped.brand = baseSnap.brand.trim();
     skipNextAttrFetchRef.current = '';
     setMappedAttributes(freshMapped);
-    setMappedCategoryId('');
+    setMappedCategoryIdSync('');
     setMappedCategoryName('');
     setAttributes([]);
     setCategoryStatus(null);
     setAttributeStatus(null);
     setUserConfirmed(false);
 
-    const pairKey = `${product.id}:${store.id}`;
     if (autoMappedKeyRef.current !== pairKey) {
       autoMappedKeyRef.current = pairKey;
       void handleAiPickCategoryAndFill({
@@ -1258,14 +1346,37 @@ export function ListingWorkflowView({
     }
 
     let cancelled = false;
+    const effectRunId = runIdRef.current;
     setLoadingAttributes(true);
-    setAttributeStatus(null);
+    if (!aiFillingRef.current) {
+      setAttributeStatus(null);
+    }
     fetchCategoryAttributes(store, user.uid, mappedCategoryId)
       .then((fetched) => {
-        if (!cancelled) setAttributes(fetched);
+        if (cancelled || effectRunId !== runIdRef.current) return;
+        setAttributes(fetched);
+        if (autoFillRestoredRef.current) {
+          autoFillRestoredRef.current = false;
+          const snap = restoredSnapRef.current || getCurrentSnapshot();
+          restoredSnapRef.current = null;
+          const product = productsRef.current.find((p) => p.id === selectedProductIdRef.current) || null;
+          if (product) {
+            void runAiFillAttributes(
+              store,
+              product,
+              mappedCategoryNameRef.current || mappedCategoryId,
+              fetched,
+              snap,
+              mappedAttributesRef.current,
+              effectRunId
+            );
+          }
+        }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && effectRunId === runIdRef.current) {
+          autoFillRestoredRef.current = false;
+          restoredSnapRef.current = null;
           setAttributes([]);
           const message = `Failed to load category attributes: ${formatErrorMessage(err)}`;
           setAttributeStatus({ tone: 'error', message });
@@ -1273,7 +1384,7 @@ export function ListingWorkflowView({
         }
       })
       .finally(() => {
-        if (!cancelled) setLoadingAttributes(false);
+        if (!cancelled && effectRunId === runIdRef.current) setLoadingAttributes(false);
       });
 
     return () => {
@@ -1410,7 +1521,7 @@ export function ListingWorkflowView({
 
     if (!nextId) {
       skipNextAttrFetchRef.current = '';
-      setMappedCategoryId('');
+      setMappedCategoryIdSync('');
       setMappedCategoryName('');
       setAttributes([]);
       return;
@@ -1422,7 +1533,7 @@ export function ListingWorkflowView({
       skipNextAttrFetchRef.current =
         String(mappedCategoryIdRef.current) !== nextId ? `${selectedStore.id}:${nextId}` : '';
     }
-    setMappedCategoryId(nextId);
+    setMappedCategoryIdSync(nextId);
     setMappedCategoryName(nextName);
 
     if (!user || !selectedStore) return;
@@ -1436,6 +1547,28 @@ export function ListingWorkflowView({
       mappedAttributesRef.current,
       runId
     );
+  };
+
+  const handlePromoImageUpload = async (file: File | null) => {
+    if (!file || uploadingPromo) return;
+    setUploadingPromo(true);
+    setPromoUploadError(null);
+    setPromoImageFailed(false);
+    try {
+      const dataUrl = await prepareImageDataUrl(file);
+      const res = await apiRequest<{ url: string }>('/api/media/upload', {
+        method: 'POST',
+        body: { dataUrl },
+      });
+      cacheUploadedMediaPreview(res.url, dataUrl);
+      setBuyerPromotionImage(res.url);
+    } catch (err) {
+      const msg = formatErrorMessage(err, `Failed to upload "${file.name}".`);
+      setPromoUploadError(msg);
+      setFeedback({ tone: 'error', message: msg });
+    } finally {
+      setUploadingPromo(false);
+    }
   };
 
   const handleSearchCategories = async (queryOverride?: string) => {
@@ -1458,7 +1591,7 @@ export function ListingWorkflowView({
       if (cats.length === 0) {
         if (mappedCategoryId) {
           skipNextAttrFetchRef.current = '';
-          setMappedCategoryId('');
+          setMappedCategoryIdSync('');
           setMappedCategoryName('');
           setAttributes([]);
         }
@@ -1477,7 +1610,7 @@ export function ListingWorkflowView({
         const onlyName = only.name || only.path || onlyId;
         skipNextAttrFetchRef.current =
           String(mappedCategoryIdRef.current) !== onlyId ? `${selectedStore.id}:${onlyId}` : '';
-        setMappedCategoryId(onlyId);
+        setMappedCategoryIdSync(onlyId);
         setMappedCategoryName(onlyName);
         setCategoryStatus({
           tone: 'success',
@@ -1497,7 +1630,7 @@ export function ListingWorkflowView({
 
       if (mappedCategoryId && !cats.some((c) => String(c.id) === String(mappedCategoryId))) {
         skipNextAttrFetchRef.current = '';
-        setMappedCategoryId('');
+        setMappedCategoryIdSync('');
         setMappedCategoryName('');
         setAttributes([]);
       }
@@ -1730,12 +1863,13 @@ export function ListingWorkflowView({
     }
   }
 
-  const isBusyLoading = loadingCategories || loadingAttributes || aiPicking || aiFilling || uploadingVideo;
+  const isBusyLoading =
+    loadingCategories || loadingAttributes || aiPicking || aiFilling || uploadingVideo || uploadingPromo;
   const isPublishDisabled =
     submitting || savingDraft || isBusyLoading || validationErrors.length > 0 || !userConfirmed;
 
   const handleSaveDraft = async () => {
-    if (!user || !selectedProduct || !selectedStore || savingDraft || submitting || uploadingVideo) return;
+    if (!user || !selectedProduct || !selectedStore || savingDraft || submitting || uploadingVideo || uploadingPromo) return;
     setSavingDraft(true);
     setFeedback(null);
     try {
@@ -2473,20 +2607,11 @@ export function ListingWorkflowView({
                   )}
 
                   {/* Product Images & Buyer Promotion Image */}
-                  <div className="space-y-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="space-y-3 p-3 bg-slate-50 border border-slate-200 rounded-lg">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-medium text-slate-700">
                         Product Images ({selectedProduct.images.length}) <span className="text-red-600">*</span>
                       </span>
-                      {buyerPromotionImage && (
-                        <button
-                          type="button"
-                          onClick={() => setBuyerPromotionImage('')}
-                          className="text-[11px] text-slate-500 hover:text-slate-800 cursor-pointer"
-                        >
-                          Clear promo image
-                        </button>
-                      )}
                     </div>
                     {selectedProduct.images.length === 0 ? (
                       <p className="text-xs text-red-700">
@@ -2505,9 +2630,13 @@ export function ListingWorkflowView({
                             <button
                               key={`${img}-${idx}`}
                               type="button"
-                              onClick={() => setBuyerPromotionImage(img)}
+                              onClick={() => {
+                                setBuyerPromotionImage(img);
+                                setPromoUploadError(null);
+                                setPromoImageFailed(false);
+                              }}
                               title={`Click to set as Buyer Promotion Image · Alt: ${alt}`}
-                              className={`group flex flex-col items-center gap-1 shrink-0 w-16 cursor-pointer`}
+                              className="group flex flex-col items-center gap-1 shrink-0 w-16 cursor-pointer"
                             >
                               <div
                                 className={`relative w-14 h-14 rounded-md overflow-hidden border bg-white ${
@@ -2539,28 +2668,102 @@ export function ListingWorkflowView({
                             </button>
                           );
                         })}
-                        {buyerPromotionImage && !selectedProduct.images.includes(buyerPromotionImage) && (
-                          <div className="flex flex-col items-center gap-1 shrink-0 w-16">
-                            <div className="relative w-14 h-14 rounded-md overflow-hidden border border-blue-600 ring-2 ring-blue-500/40 bg-white">
-                              <SecureMediaImage
-                                src={buyerPromotionImage}
-                                alt="Buyer promotion image"
-                                className="w-full h-full object-cover"
-                              />
-                              <span className="absolute bottom-0 inset-x-0 bg-blue-600/90 text-white text-[9px] font-medium text-center py-0.5">
-                                Promo
-                              </span>
-                            </div>
-                            <span className="text-[10px] text-slate-500 truncate w-full text-center">
-                              Dedicated
-                            </span>
-                          </div>
-                        )}
                       </div>
                     )}
-                    <p className="text-[11px] text-slate-500">
-                      Click any thumbnail to pick it as the Buyer Promotion Image.
-                    </p>
+
+                    {/* Dedicated Buyer Promotion Image Card (always visible) */}
+                    <div className="pt-2.5 border-t border-slate-200 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-slate-700">
+                          Buyer Promotion Image (Optional)
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <label className="relative inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 cursor-pointer">
+                            <input
+                              type="file"
+                              accept={IMAGE_FILE_INPUT_ACCEPT}
+                              disabled={uploadingPromo}
+                              onChange={(e) => {
+                                const file = e.target.files?.[0] || null;
+                                e.target.value = '';
+                                void handlePromoImageUpload(file);
+                              }}
+                              className="sr-only"
+                            />
+                            {uploadingPromo ? (
+                              <>
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                <span>Uploading...</span>
+                              </>
+                            ) : (
+                              <>
+                                <ImagePlus className="w-3 h-3" />
+                                <span>{buyerPromotionImage ? 'Replace Image' : 'Upload Dedicated Image'}</span>
+                              </>
+                            )}
+                          </label>
+                          {buyerPromotionImage && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBuyerPromotionImage('');
+                                setPromoUploadError(null);
+                                setPromoImageFailed(false);
+                              }}
+                              className="text-xs text-slate-500 hover:text-red-600 cursor-pointer"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {promoUploadError && (
+                        <div className="p-2 bg-red-50 border border-red-200 rounded-md text-xs text-red-800 flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>{promoUploadError}</span>
+                        </div>
+                      )}
+
+                      {buyerPromotionImage ? (
+                        <div className="flex items-center gap-3 p-2 bg-white border border-blue-200 rounded-lg">
+                          <div className="relative w-16 h-16 rounded-md border border-blue-600 overflow-hidden bg-slate-50 shrink-0">
+                            <SecureMediaImage
+                              src={buyerPromotionImage}
+                              alt="Selected buyer promotion image"
+                              className="w-full h-full object-cover"
+                              onLoadStatusChange={(status) => setPromoImageFailed(status === 'error')}
+                            />
+                            <span className="absolute bottom-0 inset-x-0 bg-blue-600/90 text-white text-[9px] font-medium text-center py-0.5">
+                              Promo
+                            </span>
+                          </div>
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <p className="text-xs font-medium text-slate-800">
+                              {selectedProduct.images.includes(buyerPromotionImage)
+                                ? 'Selected from product images'
+                                : 'Dedicated uploaded promotion image'}
+                            </p>
+                            {promoImageFailed ? (
+                              <p className="text-[11px] text-amber-700 flex items-start gap-1">
+                                <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                                <span>
+                                  Preview could not be loaded. Re-upload the promotion image or pick a product image above.
+                                </span>
+                              </p>
+                            ) : (
+                              <p className="text-[11px] text-slate-500">
+                                Uploaded first to Daraz when publishing. Save draft or publish to keep this change.
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-slate-500">
+                          Upload a dedicated promo image or click any product image above to set it as the Buyer Promotion Image.
+                        </p>
+                      )}
+                    </div>
                   </div>
 
                   {/* Product Name & Urdu Product Name */}
