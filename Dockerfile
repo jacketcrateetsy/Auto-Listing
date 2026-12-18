@@ -23,6 +23,7 @@ COPY --from=builder /app/dist ./dist
 COPY server.ts firebase-applet-config.json ./
 COPY server ./server
 COPY src/types ./src/types
+COPY src/lib ./src/lib
 
 RUN mkdir -p /app/.server-uploads /app/.server-vault && chown -R node:node /app
 
