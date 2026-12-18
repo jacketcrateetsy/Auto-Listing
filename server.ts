@@ -58,11 +58,13 @@ import {
   type TargetMarketplacePromptContext,
 } from './server/services/geminiService.ts';
 import {
+  MAX_VIDEO_BYTES,
   filterOwnedMediaRefs,
   getMediaStorageHealth,
   parseOwnedMediaRef,
   readMediaFileForUser,
   saveUploadedBase64Image,
+  saveUploadedVideoBuffer,
 } from './server/services/mediaStorage.ts';
 import { generateUserGuidePdfBuffer } from './server/services/pdfGuideService.ts';
 
@@ -80,7 +82,7 @@ function mapErrorStatus(message: string, fallback = 500): number {
   if (/resource_exhausted|quota|rate[- ]limit|too many requests|"code"\s*:\s*429|\(429\)/i.test(message)) {
     return 429;
   }
-  if (/timed out|deadline|"code"\s*:\s*503|service unavailable|overloaded/i.test(message)) {
+  if (/timed out|timeout|aborted due to timeout|deadline|"code"\s*:\s*503|service unavailable|overloaded/i.test(message)) {
     return 503;
   }
   return fallback;
@@ -255,6 +257,49 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
     }
   });
 
+  const rawVideoParser = express.raw({
+    type: ['video/mp4', 'video/webm', 'video/quicktime', 'video/x-m4v'],
+    limit: MAX_VIDEO_BYTES,
+  });
+
+  app.post(
+    '/api/media/upload-video',
+    authMiddleware,
+    mediaUploadLimiter,
+    rawVideoParser,
+    (err: unknown, _req: Request, res: Response, next: NextFunction) => {
+      if (!err) {
+        next();
+        return;
+      }
+      const errObj = err as { type?: string; status?: number };
+      if (errObj.type === 'entity.too.large' || errObj.status === 413) {
+        res.status(413).json({
+          error: `Uploaded video is too large (maximum ${Math.floor(MAX_VIDEO_BYTES / (1024 * 1024))} MB).`,
+        });
+        return;
+      }
+      res.status(400).json({ error: 'Invalid video upload payload.' });
+    },
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const uid = req.user!.uid;
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+          res.status(400).json({
+            error: `Unsupported or empty video file. Upload an MP4, WebM, or MOV video up to ${Math.floor(MAX_VIDEO_BYTES / (1024 * 1024))} MB.`,
+          });
+          return;
+        }
+        const declaredMime = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
+        const saved = await saveUploadedVideoBuffer(uid, req.body, declaredMime);
+        res.json(saved);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Video upload failed.';
+        res.status(mapErrorStatus(message, 400)).json({ error: message });
+      }
+    }
+  );
+
   app.get('/api/media/:uid/:filename', authMiddleware, async (req: AuthenticatedRequest, res) => {
     try {
       const uid = String(req.params.uid);
@@ -265,6 +310,8 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
       }
       const media = await readMediaFileForUser(uid, filename);
       res.setHeader('Content-Type', media.mimeType);
+      res.setHeader('Content-Length', String(media.sizeBytes));
+      res.setHeader('Content-Disposition', `inline; filename="${media.filename}"`);
       res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.send(media.buffer);
@@ -735,7 +782,9 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
         res.status(400).json({ error: 'query must be a string up to 200 characters.' });
         return;
       }
+      let storeMode = 'unknown';
       const authoritativeStore = await getOwnedStore(auth, store.storeId);
+      storeMode = authoritativeStore.mode;
       if (authoritativeStore.marketplaceType !== marketplaceType) {
         res.status(400).json({ error: 'Store marketplace type mismatch.' });
         return;
@@ -743,9 +792,14 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
       const secrets = await getDecryptedCredentials(auth, store.storeId);
       const adapter = getAdapter(marketplaceType);
       const result = await adapter.fetchCategories({ store: authoritativeStore, secrets }, query);
+      if (result.categories.length === 0 && !(query || '').trim()) {
+        console.warn(`[categories] ${marketplaceType} (${storeMode}) returned 0 categories for empty query.`);
+      }
       res.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to fetch categories.';
+      const queryLen = typeof req.body?.query === 'string' ? req.body.query.length : 0;
+      console.warn(`[categories] ${String(req.params.marketplaceType || 'unknown')} (queryLen=${queryLen}) failed: ${message}`);
       res.status(mapErrorStatus(message, 500)).json({ error: message });
     }
   });
@@ -820,6 +874,21 @@ export function createApiApp(deps: ApiAppDependencies = {}) {
         if (typeof ref === 'string' && ref.trim().startsWith('/api/media/')) {
           if (!parseOwnedMediaRef(ref.trim(), auth.ownerId)) {
             res.status(403).json({ error: "Forbidden: Cannot publish another user's uploaded image." });
+            return;
+          }
+        }
+      }
+      const extraMediaRefs: unknown[] = [
+        rawBody.product.attributes?.videoUrl,
+        rawBody.product.attributes?.buyerPromotionImage,
+        rawBody.product.aiMetadata?.videoUrl,
+        rawBody.product.aiMetadata?.buyerPromotionImage,
+        ...Object.values(validatedFields.value.mappedAttributes || {}),
+      ];
+      for (const ref of extraMediaRefs) {
+        if (typeof ref === 'string' && ref.trim().startsWith('/api/media/')) {
+          if (!parseOwnedMediaRef(ref.trim(), auth.ownerId)) {
+            res.status(403).json({ error: "Forbidden: Cannot publish another user's uploaded media." });
             return;
           }
         }

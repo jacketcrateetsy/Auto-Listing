@@ -270,6 +270,40 @@ describe('Express API route security and contract tests', () => {
     });
     assert.equal(crossUser.status, 403);
 
+    const crossVideo = await fetch(`${baseUrl}/api/adapters/daraz/publish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...baseBody,
+        mappedAttributes: { video: '/api/media/user_b/vid_1.mp4' },
+      }),
+    });
+    assert.equal(crossVideo.status, 403);
+
+    const crossAttrVideo = await fetch(`${baseUrl}/api/adapters/daraz/publish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...baseBody,
+        product: { ...baseBody.product, attributes: { videoUrl: '/api/media/user_b/vid_1.mp4' } },
+      }),
+    });
+    assert.equal(crossAttrVideo.status, 403);
+
+    const badVideoMime = await fetch(`${baseUrl}/api/media/upload-video`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'video/x-msvideo' },
+      body: Buffer.from('not-allowed'),
+    });
+    assert.equal(badVideoMime.status, 400);
+
+    const spoofedVideo = await fetch(`${baseUrl}/api/media/upload-video`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'video/mp4' },
+      body: Buffer.from('this-is-not-an-mp4-file'),
+    });
+    assert.equal(spoofedVideo.status, 400);
+
     uploadShouldFail = true;
     createCalls = 0;
     const blocked = await fetch(`${baseUrl}/api/adapters/daraz/publish`, {

@@ -101,6 +101,10 @@ export function formatErrorMessage(err: unknown, fallback = 'An unexpected error
     return 'Network error: unable to reach the server. Check your connection or refresh the page and try again.';
   }
 
+  if (/^the operation was aborted due to timeout\.?$/i.test(trimmed) || /^timeouterror$/i.test(trimmed)) {
+    return 'Request timed out while waiting for the marketplace server. Please try again.';
+  }
+
   const directJson = tryFormatJsonError(trimmed);
   if (directJson) {
     return directJson;

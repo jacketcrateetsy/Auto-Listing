@@ -474,12 +474,337 @@ function toPositiveNumber(value: unknown, decimals = 3): number {
   return Math.round(num * factor) / factor;
 }
 
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const WEIGHT_UNIT_RE =
+  /(?:\d+(?:\.\d+)?\s*(?:-|–|—|\bto\b)\s*)?(\d+(?:\.\d+)?)\s*(kilograms?|kilos?|kgs?|kg|milligrams?|mg|grams?|gms?|gm|g|pounds?|lbs?|lb|ounces?|oz)(?=$|[^a-z])/i;
+
+const DIM_UNIT_RE =
+  /(?:\d+(?:\.\d+)?\s*(?:-|–|—|\bto\b)\s*)?(\d+(?:\.\d+)?)\s*(?:(millimet(?:er|re)s?|mm|centimet(?:er|re)s?|cm|met(?:er|re)s?|m|inch(?:es)?|in|feet|foot|ft)(?=$|[^a-z])|(["']))/i;
+
+const BARE_NUMBER_RANGE_RE =
+  /^\s*(?:approx\.?|about|~|around|≈)?\s*(?:\d+(?:\.\d+)?\s*(?:-|–|—|\bto\b)\s*)?(\d+(?:\.\d+)?)\s*$/i;
+
+function convertWeightUnitToKg(amount: number, unitRaw: string): number {
+  const u = unitRaw.trim().toLowerCase();
+  if (u === 'mg' || u.startsWith('milligram')) return amount / 1_000_000;
+  if (u === 'g' || u === 'gm' || u === 'gms' || u.startsWith('gram')) return amount / 1000;
+  if (u === 'lb' || u === 'lbs' || u.startsWith('pound')) return amount * 0.45359237;
+  if (u === 'oz' || u.startsWith('ounce')) return amount * 0.0283495231;
+  return amount;
+}
+
+function convertDimensionUnitToCm(amount: number, unitRaw: string): number {
+  const u = unitRaw.trim().toLowerCase();
+  if (u === 'mm' || u.startsWith('millimet')) return amount / 10;
+  if (u === 'cm' || u.startsWith('centimet')) return amount;
+  if (u === 'm' || u.startsWith('met')) return amount * 100;
+  if (u === 'in' || u.startsWith('inch') || u === '"') return amount * 2.54;
+  if (u === 'ft' || u === 'foot' || u === 'feet' || u === "'") return amount * 30.48;
+  return amount;
+}
+
+/**
+ * Parses a weight value (number or string such as "450 g", "0.5 kg", "1.2 lbs", "400-500 g") into kilograms.
+ */
+export function parseWeightKg(value: unknown): number {
+  if (typeof value === 'number') return toPositiveNumber(value, 3);
+  if (typeof value !== 'string') return 0;
+  const cleaned = value.trim().replace(/(\d),(\d{3})(?!\d)/g, '$1$2');
+  if (!cleaned) return 0;
+  const unitMatch = cleaned.match(WEIGHT_UNIT_RE);
+  if (unitMatch) {
+    const amount = Number(unitMatch[1]);
+    if (Number.isFinite(amount) && amount > 0) {
+      return toPositiveNumber(convertWeightUnitToKg(amount, unitMatch[2]), 3);
+    }
+  }
+  const bareMatch = cleaned.match(BARE_NUMBER_RANGE_RE);
+  if (bareMatch) {
+    return toPositiveNumber(Number(bareMatch[1]), 3);
+  }
+  return 0;
+}
+
+/**
+ * Parses a length/width/height value (number or string such as "20 cm", "120 mm", "8 in", '6"') into centimeters.
+ */
+export function parseDimensionCm(value: unknown): number {
+  if (typeof value === 'number') return toPositiveNumber(value, 1);
+  if (typeof value !== 'string') return 0;
+  const cleaned = value.trim().replace(/(\d),(\d{3})(?!\d)/g, '$1$2');
+  if (!cleaned) return 0;
+  const unitMatch = cleaned.match(DIM_UNIT_RE);
+  if (unitMatch) {
+    const amount = Number(unitMatch[1]);
+    const unit = unitMatch[2] || unitMatch[3] || 'cm';
+    if (Number.isFinite(amount) && amount > 0) {
+      return toPositiveNumber(convertDimensionUnitToCm(amount, unit), 1);
+    }
+  }
+  const bareMatch = cleaned.match(BARE_NUMBER_RANGE_RE);
+  if (bareMatch) {
+    return toPositiveNumber(Number(bareMatch[1]), 1);
+  }
+  return 0;
+}
+
+/**
+ * Parses combined dimensions from either an object ({ length, width, height, unit }) or string ("20 x 14 x 8 cm").
+ */
+export function parseCombinedDimensionsCm(
+  value: unknown
+): { length: number; width: number; height: number } | null {
+  if (isRecordObject(value)) {
+    const unit = typeof value.unit === 'string' ? value.unit.trim() : '';
+    const toVal = (raw: unknown): number => {
+      if (raw === undefined || raw === null) return 0;
+      if (typeof raw === 'number' && unit) return parseDimensionCm(`${raw} ${unit}`);
+      return parseDimensionCm(raw);
+    };
+    const length = toVal(value.length ?? value.l ?? value.packageLength ?? value.package_length);
+    const width = toVal(value.width ?? value.w ?? value.packageWidth ?? value.package_width);
+    const height = toVal(value.height ?? value.h ?? value.depth ?? value.packageHeight ?? value.package_height);
+    if (length > 0 || width > 0 || height > 0) {
+      return { length, width, height };
+    }
+    return null;
+  }
+  if (typeof value !== 'string') return null;
+  const cleaned = value.trim().replace(/(\d),(\d{3})(?!\d)/g, '$1$2');
+  if (!cleaned) return null;
+  const match = cleaned.match(
+    /(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch(?:es)?|ft|"|')?(?![a-z])\s*(?:\([lwh]\))?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch(?:es)?|ft|"|')?(?![a-z])\s*(?:\([lwh]\))?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|millimet(?:er|re)s?|centimet(?:er|re)s?|met(?:er|re)s?|m|inch(?:es)?|in|feet|foot|ft|"|')?(?![a-z])/i
+  );
+  if (!match) return null;
+  const sharedUnit = match[6] || match[4] || match[2] || 'cm';
+  const length = toPositiveNumber(convertDimensionUnitToCm(Number(match[1]), match[2] || sharedUnit), 1);
+  const width = toPositiveNumber(convertDimensionUnitToCm(Number(match[3]), match[4] || sharedUnit), 1);
+  const height = toPositiveNumber(convertDimensionUnitToCm(Number(match[5]), match[6] || sharedUnit), 1);
+  if (length > 0 || width > 0 || height > 0) {
+    return { length, width, height };
+  }
+  return null;
+}
+
 function toCleanStringArray(value: unknown, maxItems = 15): string[] {
   if (!Array.isArray(value)) return [];
   return value
     .map((item) => (typeof item === 'string' ? item.trim() : ''))
     .filter(Boolean)
     .slice(0, maxItems);
+}
+
+function normalizeRawAttributePairs(rawEntries: unknown): Array<{ name: string; value: unknown }> {
+  const pairs: Array<{ name: string; value: unknown }> = [];
+  if (Array.isArray(rawEntries)) {
+    for (const entry of rawEntries) {
+      if (!isRecordObject(entry)) continue;
+      const rawName = entry.name ?? entry.key ?? entry.attribute ?? entry.field ?? entry.attrName;
+      if (typeof rawName !== 'string' || !rawName.trim()) continue;
+      const rawVal = entry.value ?? entry.val ?? entry.selectedValue ?? entry.answer;
+      pairs.push({ name: rawName.trim(), value: rawVal });
+    }
+  } else if (isRecordObject(rawEntries)) {
+    for (const [k, v] of Object.entries(rawEntries)) {
+      if (k.trim()) pairs.push({ name: k.trim(), value: v });
+    }
+  }
+  return pairs;
+}
+
+/**
+ * Extracts core listing fields (including package weight & dimensions with unit conversion)
+ * from flexible Gemini JSON shapes: listingFields, listing_fields, top-level keys, snake_case,
+ * nested/combined dimensions, and fallback attributeValues entries.
+ */
+export function extractListingFieldsFromAiResponse(
+  parsed: unknown,
+  rawAttributeEntries?: unknown
+): AiFillListingFieldsResult['listingFields'] {
+  const root = isRecordObject(parsed) ? parsed : {};
+  const sources: Record<string, unknown>[] = [];
+  if (isRecordObject(root.listingFields)) sources.push(root.listingFields);
+  if (isRecordObject(root.listing_fields)) sources.push(root.listing_fields);
+  sources.push(root);
+
+  const pickFirst = (keys: string[]): unknown => {
+    for (const src of sources) {
+      for (const key of keys) {
+        if (Object.prototype.hasOwnProperty.call(src, key)) {
+          const val = src[key];
+          if (val !== undefined && val !== null && (typeof val !== 'string' || val.trim() !== '')) {
+            return val;
+          }
+        }
+      }
+    }
+    return undefined;
+  };
+
+  let packageWeight = parseWeightKg(
+    pickFirst([
+      'packageWeight',
+      'package_weight',
+      'shippingWeight',
+      'shipping_weight',
+      'parcelWeight',
+      'parcel_weight',
+      'grossWeight',
+      'gross_weight',
+      'weightKg',
+      'weight_kg',
+      'weight',
+    ])
+  );
+  let packageLength = parseDimensionCm(
+    pickFirst([
+      'packageLength',
+      'package_length',
+      'shippingLength',
+      'shipping_length',
+      'parcelLength',
+      'lengthCm',
+      'length_cm',
+      'length',
+    ])
+  );
+  let packageWidth = parseDimensionCm(
+    pickFirst([
+      'packageWidth',
+      'package_width',
+      'shippingWidth',
+      'shipping_width',
+      'parcelWidth',
+      'widthCm',
+      'width_cm',
+      'width',
+    ])
+  );
+  let packageHeight = parseDimensionCm(
+    pickFirst([
+      'packageHeight',
+      'package_height',
+      'shippingHeight',
+      'shipping_height',
+      'parcelHeight',
+      'heightCm',
+      'height_cm',
+      'height',
+      'depth',
+    ])
+  );
+
+  if (packageLength <= 0 || packageWidth <= 0 || packageHeight <= 0) {
+    const dimCandidates = [
+      'packageDimensions',
+      'package_dimensions',
+      'parcelDimensions',
+      'parcel_dimensions',
+      'shippingDimensions',
+      'shipping_dimensions',
+      'boxDimensions',
+      'box_dimensions',
+      'dimensions',
+      'packageSize',
+      'package_size',
+    ];
+    for (const src of sources) {
+      for (const key of dimCandidates) {
+        if (!Object.prototype.hasOwnProperty.call(src, key)) continue;
+        const dims = parseCombinedDimensionsCm(src[key]);
+        if (!dims) continue;
+        if (packageLength <= 0 && dims.length > 0) packageLength = dims.length;
+        if (packageWidth <= 0 && dims.width > 0) packageWidth = dims.width;
+        if (packageHeight <= 0 && dims.height > 0) packageHeight = dims.height;
+      }
+      if (packageLength > 0 && packageWidth > 0 && packageHeight > 0) break;
+    }
+  }
+
+  const pickString = (keys: string[], maxLen: number): string | undefined => {
+    const raw = pickFirst(keys);
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    return trimmed ? trimmed.slice(0, maxLen) : undefined;
+  };
+
+  let listingTitle = pickString(['listingTitle', 'listing_title', 'title', 'name'], 300);
+  let urduName = pickString(['urduName', 'urdu_name', 'name_ur', 'urduTitle'], 250);
+  let brand = pickString(['brand', 'brandName', 'brand_name'], 120);
+  let description = pickString(['description', 'seoDescription', 'seo_description'], 10_000);
+  let productVolume = pickString(['productVolume', 'product_volume', 'volume', 'capacity'], 80);
+  const rawDanger = pickFirst(['dangerousGoods', 'dangerous_goods', 'hazmat', 'hazardousMaterials']);
+  let dangerousGoods = typeof rawDanger === 'string' && rawDanger.trim() ? normalizeDangerousGoods(rawDanger) : undefined;
+  let sellerSku = pickString(['sellerSku', 'seller_sku', 'SellerSku', 'suggestedSku', 'sku'], 60);
+
+  const rawHighlights = pickFirst(['highlights', 'shortDescription', 'short_description', 'bulletPoints', 'bullet_points']);
+  let highlights: string[] = [];
+  if (Array.isArray(rawHighlights)) {
+    highlights = toCleanStringArray(rawHighlights, 10);
+  } else if (typeof rawHighlights === 'string' && rawHighlights.trim()) {
+    highlights = rawHighlights
+      .split(/\r?\n|•/)
+      .map((line) => line.replace(/^[-*]\s*/, '').trim())
+      .filter(Boolean)
+      .slice(0, 10);
+  }
+
+  // Fallback: rescue shipping specs or core fields if the model emitted them inside attributeValues
+  const attrPairs = normalizeRawAttributePairs(rawAttributeEntries);
+  for (const { name, value } of attrPairs) {
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '');
+    if (packageWeight <= 0 && (slug === 'packageweight' || slug === 'packageweightkg' || slug === 'shippingweight' || slug === 'weight')) {
+      packageWeight = parseWeightKg(value);
+    } else if (packageLength <= 0 && (slug === 'packagelength' || slug === 'packagelengthcm' || slug === 'length')) {
+      packageLength = parseDimensionCm(value);
+    } else if (packageWidth <= 0 && (slug === 'packagewidth' || slug === 'packagewidthcm' || slug === 'width')) {
+      packageWidth = parseDimensionCm(value);
+    } else if (packageHeight <= 0 && (slug === 'packageheight' || slug === 'packageheightcm' || slug === 'height')) {
+      packageHeight = parseDimensionCm(value);
+    } else if (
+      (packageLength <= 0 || packageWidth <= 0 || packageHeight <= 0) &&
+      (slug === 'packagedimensions' || slug === 'dimensions' || slug === 'packagesize')
+    ) {
+      const dims = parseCombinedDimensionsCm(value);
+      if (dims) {
+        if (packageLength <= 0 && dims.length > 0) packageLength = dims.length;
+        if (packageWidth <= 0 && dims.width > 0) packageWidth = dims.width;
+        if (packageHeight <= 0 && dims.height > 0) packageHeight = dims.height;
+      }
+    } else if (!urduName && (slug === 'nameur' || slug === 'urduname') && typeof value === 'string' && value.trim()) {
+      urduName = value.trim().slice(0, 250);
+    } else if (!brand && slug === 'brand' && typeof value === 'string' && value.trim()) {
+      brand = value.trim().slice(0, 120);
+    } else if (!productVolume && (slug === 'productvolume' || slug === 'volume') && typeof value === 'string' && value.trim()) {
+      productVolume = value.trim().slice(0, 80);
+    } else if (!dangerousGoods && (slug === 'dangerousgoods' || slug === 'hazmat') && typeof value === 'string' && value.trim()) {
+      dangerousGoods = normalizeDangerousGoods(value);
+    } else if (!sellerSku && slug === 'sellersku' && typeof value === 'string' && value.trim()) {
+      sellerSku = value.trim().slice(0, 60);
+    } else if (!listingTitle && slug === 'name' && typeof value === 'string' && value.trim()) {
+      listingTitle = value.trim().slice(0, 300);
+    } else if (!description && slug === 'description' && typeof value === 'string' && value.trim()) {
+      description = value.trim().slice(0, 10_000);
+    }
+  }
+
+  return {
+    listingTitle,
+    urduName,
+    brand,
+    description,
+    highlights,
+    packageWeight: packageWeight > 0 ? packageWeight : undefined,
+    packageLength: packageLength > 0 ? packageLength : undefined,
+    packageWidth: packageWidth > 0 ? packageWidth : undefined,
+    packageHeight: packageHeight > 0 ? packageHeight : undefined,
+    productVolume,
+    dangerousGoods,
+    sellerSku,
+  };
 }
 
 const UNIVERSAL_CONTENT_PROFILE: AdapterContentProfile = {
@@ -774,6 +1099,8 @@ export async function analyzeProductImagesWithGemini(params: {
           .slice(0, 40)
       : '';
 
+  const extractedShipping = extractListingFieldsFromAiResponse(parsed);
+
   return {
     title: cleanTitle,
     urduName: typeof parsed.urduName === 'string' ? parsed.urduName.trim() : '',
@@ -790,10 +1117,10 @@ export async function analyzeProductImagesWithGemini(params: {
     highlights: cleanHighlights,
     visibleCharacteristics: toCleanStringArray(parsed.visibleCharacteristics, 15),
     imageAltTexts: paddedAltTexts,
-    packageWeight: toPositiveNumber(parsed.packageWeight, 3),
-    packageLength: toPositiveNumber(parsed.packageLength, 1),
-    packageWidth: toPositiveNumber(parsed.packageWidth, 1),
-    packageHeight: toPositiveNumber(parsed.packageHeight, 1),
+    packageWeight: extractedShipping.packageWeight ?? 0,
+    packageLength: extractedShipping.packageLength ?? 0,
+    packageWidth: extractedShipping.packageWidth ?? 0,
+    packageHeight: extractedShipping.packageHeight ?? 0,
     productVolume: typeof parsed.productVolume === 'string' ? parsed.productVolume.trim().slice(0, 80) : '',
     dangerousGoods: normalizeDangerousGoods(parsed.dangerousGoods),
     language: outputLanguage,
@@ -953,23 +1280,54 @@ export async function selectBestMarketplaceCategoryWithGemini(params: {
   };
 }
 
-function selectPromptOptions(options: string[], hintText: string, maxOpts = 80): string[] {
+const SAFE_GENERIC_OPTION_RE =
+  /^(no brand|no warranty|none|other|not specified|multicolor|universal|standard|yes|no|all|default)$/i;
+
+function selectPromptOptions(options: string[], hintText: string, maxOpts = 50): string[] {
   if (options.length <= maxOpts) return options;
-  const tokens = hintText
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 2);
-  const matched: string[] = [];
+  const tokens = Array.from(
+    new Set(
+      hintText
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 2)
+    )
+  );
+  const scored: Array<{ opt: string; score: number; idx: number }> = [];
+  const generics: string[] = [];
   const rest: string[] = [];
-  for (const opt of options) {
-    const low = opt.toLowerCase();
-    if (tokens.some((t) => low.includes(t)) || /^(other|none|no brand|no warranty|multicolor|not specified)$/i.test(low)) {
-      matched.push(opt);
+  for (let i = 0; i < options.length; i++) {
+    const opt = options[i];
+    const low = opt.toLowerCase().trim();
+    if (SAFE_GENERIC_OPTION_RE.test(low)) {
+      generics.push(opt);
+      continue;
+    }
+    let hits = 0;
+    for (const t of tokens) {
+      if (low.includes(t)) hits += 1;
+    }
+    if (hits > 0) {
+      scored.push({ opt, score: hits, idx: i });
     } else {
       rest.push(opt);
     }
   }
-  return [...matched.slice(0, maxOpts), ...rest.slice(0, Math.max(0, maxOpts - matched.length))];
+  scored.sort((a, b) => b.score - a.score || a.opt.length - b.opt.length || a.idx - b.idx);
+  const genericBudget = Math.min(generics.length, Math.max(4, Math.floor(maxOpts * 0.2)));
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (item: string) => {
+    if (out.length >= maxOpts || seen.has(item)) return;
+    seen.add(item);
+    out.push(item);
+  };
+  for (const item of scored.slice(0, maxOpts - genericBudget)) push(item.opt);
+  for (const g of generics.slice(0, genericBudget)) push(g);
+  for (const item of scored) push(item.opt);
+  for (const g of generics) push(g);
+  for (const r of rest) push(r);
+  return out;
 }
 
 const CORE_LISTING_ATTR_KEYS_LOWER = new Set([
@@ -987,8 +1345,57 @@ const CORE_LISTING_ATTR_KEYS_LOWER = new Set([
   'package_height',
 ]);
 
+const JUNK_TEXT_VALUE_RE =
+  /^(?:null|undefined|n\/a|na|none|unknown|not\s+(?:available|applicable|specified|known|provided|found)|tbd|todo|-+|—+|\?+)$/i;
+
+const OPTION_TOKEN_SYNONYMS: Record<string, string[]> = {
+  grey: ['gray'],
+  gray: ['grey'],
+  colour: ['color'],
+  color: ['colour'],
+  multicolour: ['multicolor'],
+  multicolor: ['multicolour'],
+  aluminium: ['aluminum'],
+  aluminum: ['aluminium'],
+  usbc: ['typec'],
+  typec: ['usbc'],
+  lipo: ['lithium', 'polymer'],
+  liion: ['lithium', 'ion'],
+  unisex: ['men', 'women', 'both'],
+  wireless: ['bluetooth', 'cordless'],
+  bluetooth: ['wireless'],
+  waterresistant: ['splashproof'],
+  splashproof: ['waterresistant'],
+  rechargeable: ['battery'],
+};
+
+const OPTION_STOPWORDS = new Set(['the', 'and', 'for', 'with', 'of', 'a', 'an', 'in', 'on', 'to', 'or', 'by']);
+const OPTION_NEGATION_RE = /\b(?:no|non|not|without|none|never|free)\b/i;
+
 function normalizeAttrKeySlug(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function tokenizeOption(value: string): Set<string> {
+  const raw = value
+    .toLowerCase()
+    .replace(/usb[\s-]*c/g, 'usbc')
+    .replace(/type[\s-]*c/g, 'typec')
+    .replace(/li[\s-]*po/g, 'lipo')
+    .replace(/li[\s-]*ion/g, 'liion')
+    .replace(/water[\s-]*resistant/g, 'waterresistant')
+    .replace(/splash[\s-]*proof/g, 'splashproof')
+    .replace(/multi[\s-]*colou?r/g, 'multicolor')
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2 && !OPTION_STOPWORDS.has(t));
+  const out = new Set<string>(raw);
+  for (const tok of raw) {
+    const syns = OPTION_TOKEN_SYNONYMS[tok];
+    if (syns) {
+      for (const s of syns) out.add(s);
+    }
+  }
+  return out;
 }
 
 function matchSingleOptionValue(clean: string, options: string[]): string {
@@ -1003,14 +1410,53 @@ function matchSingleOptionValue(clean: string, options: string[]): string {
     const bySlug = options.find((o) => normalizeAttrKeySlug(o) === slug);
     if (bySlug) return bySlug;
   }
+  const cleanNeg = OPTION_NEGATION_RE.test(low);
   if (low.length >= 2) {
-    const partial = options.find((o) => {
+    const partials = options.filter((o) => {
       const oLow = o.trim().toLowerCase();
-      return oLow.length >= 2 && (oLow.includes(low) || low.includes(oLow));
+      if (oLow.length < 2) return false;
+      if (OPTION_NEGATION_RE.test(oLow) !== cleanNeg) return false;
+      return oLow.includes(low) || low.includes(oLow);
     });
-    if (partial) return partial;
+    if (partials.length > 0) {
+      partials.sort((a, b) => Math.abs(a.length - clean.length) - Math.abs(b.length - clean.length));
+      return partials[0];
+    }
   }
-  return '';
+
+  // Token-overlap / synonym match (guarded against flipping negation such as "No Warranty" vs "Brand Warranty")
+  const cleanTokens = tokenizeOption(clean);
+  if (cleanTokens.size === 0) return '';
+  let bestOpt = '';
+  let bestScore = 0;
+  let bestLenDiff = Number.POSITIVE_INFINITY;
+  for (const opt of options) {
+    const oLow = opt.trim().toLowerCase();
+    if (OPTION_NEGATION_RE.test(oLow) !== cleanNeg) continue;
+    const optTokens = tokenizeOption(opt);
+    if (optTokens.size === 0) continue;
+    let overlap = 0;
+    let maxTokLen = 0;
+    for (const t of cleanTokens) {
+      if (optTokens.has(t)) {
+        overlap += 1;
+        if (t.length > maxTokLen) maxTokLen = t.length;
+      }
+    }
+    if (overlap === 0) continue;
+    const unionSize = new Set([...cleanTokens, ...optTokens]).size;
+    const ratio = overlap / unionSize;
+    const qualifies = overlap >= 2 || (overlap === 1 && ratio >= 0.5 && maxTokLen >= 4);
+    if (!qualifies) continue;
+    const score = overlap + ratio;
+    const lenDiff = Math.abs(opt.length - clean.length);
+    if (score > bestScore || (score === bestScore && lenDiff < bestLenDiff)) {
+      bestScore = score;
+      bestLenDiff = lenDiff;
+      bestOpt = opt;
+    }
+  }
+  return bestOpt;
 }
 
 function matchAllowedOption(rawValue: string, options: string[], isRequired: boolean): string {
@@ -1031,6 +1477,35 @@ function matchAllowedOption(rawValue: string, options: string[], isRequired: boo
     return safeDefault || '';
   }
   return '';
+}
+
+function parseNumericAttributeValue(spec: MarketplaceAttribute, rawStr: string): number | null {
+  const clean = rawStr.trim();
+  if (!clean || JUNK_TEXT_VALUE_RE.test(clean)) return null;
+  const specHint = `${spec.name} ${spec.label}`.toLowerCase();
+  const normalized = clean.replace(/(\d),(\d{3})(?!\d)/g, '$1$2');
+
+  if (/\((?:kg|kilograms?)\)|\bkg\b|_kg\b/i.test(specHint) && WEIGHT_UNIT_RE.test(normalized)) {
+    const kg = parseWeightKg(normalized);
+    if (kg > 0) return kg;
+  } else if (/\((?:g|gms?|grams?)\)|\bgrams?\b|_g\b/i.test(specHint) && WEIGHT_UNIT_RE.test(normalized)) {
+    const kg = parseWeightKg(normalized);
+    if (kg > 0) return Math.round(kg * 1000 * 100) / 100;
+  } else if (/\((?:cm|centimet(?:er|re)s?)\)|\bcm\b|_cm\b/i.test(specHint) && DIM_UNIT_RE.test(normalized)) {
+    const cm = parseDimensionCm(normalized);
+    if (cm > 0) return cm;
+  } else if (/\((?:mm|millimet(?:er|re)s?)\)|\bmm\b|_mm\b/i.test(specHint) && DIM_UNIT_RE.test(normalized)) {
+    const cm = parseDimensionCm(normalized);
+    if (cm > 0) return Math.round(cm * 10 * 100) / 100;
+  }
+
+  const directNum = Number(normalized);
+  if (normalized && Number.isFinite(directNum)) {
+    return directNum;
+  }
+  const match = normalized.match(/-?\d+(?:\.\d+)?/);
+  const extracted = match ? Number(match[0]) : NaN;
+  return Number.isFinite(extracted) ? extracted : null;
 }
 
 export function mapAiAttributeValuesToSpecs(
@@ -1057,14 +1532,9 @@ export function mapAiAttributeValuesToSpecs(
   }
 
   const mappedAttributes: Record<string, string | number | boolean> = {};
-  if (!Array.isArray(rawEntries)) return mappedAttributes;
+  const pairs = normalizeRawAttributePairs(rawEntries);
 
-  for (const entry of rawEntries) {
-    if (!entry || typeof entry !== 'object') continue;
-    const rec = entry as { name?: unknown; value?: unknown };
-    if (typeof rec.name !== 'string') continue;
-    const keyTrim = rec.name.trim();
-    if (!keyTrim) continue;
+  for (const { name: keyTrim, value: rawValue } of pairs) {
     const keyLower = keyTrim.toLowerCase();
     const spec =
       byExactName.get(keyTrim) ||
@@ -1073,27 +1543,23 @@ export function mapAiAttributeValuesToSpecs(
       bySlug.get(normalizeAttrKeySlug(keyTrim));
     if (!spec) continue;
 
-    const rawValues = Array.isArray(rec.value)
-      ? rec.value.map((v) => (v === undefined || v === null ? '' : String(v).trim())).filter(Boolean)
-      : rec.value === undefined || rec.value === null
+    const rawValues = Array.isArray(rawValue)
+      ? rawValue.map((v) => (v === undefined || v === null ? '' : String(v).trim())).filter(Boolean)
+      : rawValue === undefined || rawValue === null
         ? []
-        : [String(rec.value).trim()].filter(Boolean);
+        : [String(rawValue).trim()].filter(Boolean);
     const rawStr = rawValues.join(', ');
 
     if (spec.inputType === 'boolean') {
-      if (/^(true|yes|1)$/i.test(rawStr)) mappedAttributes[spec.name] = true;
-      else if (/^(false|no|0)$/i.test(rawStr)) mappedAttributes[spec.name] = false;
+      if (/^(?:true|yes|1|y|supported|included|available|enabled)$/i.test(rawStr)) {
+        mappedAttributes[spec.name] = true;
+      } else if (/^(?:false|no|0|n|not supported|not included|unavailable|disabled|none)$/i.test(rawStr)) {
+        mappedAttributes[spec.name] = false;
+      }
     } else if (spec.inputType === 'number') {
-      const normalized = rawStr.replace(/,/g, '');
-      const directNum = Number(normalized);
-      if (normalized && Number.isFinite(directNum)) {
-        mappedAttributes[spec.name] = directNum;
-      } else {
-        const match = normalized.match(/-?\d+(?:\.\d+)?/);
-        const extracted = match ? Number(match[0]) : NaN;
-        if (Number.isFinite(extracted)) {
-          mappedAttributes[spec.name] = extracted;
-        }
+      const parsedNum = parseNumericAttributeValue(spec, rawStr);
+      if (parsedNum !== null) {
+        mappedAttributes[spec.name] = parsedNum;
       }
     } else if (spec.inputType === 'select' && Array.isArray(spec.options) && spec.options.length > 0) {
       let matched = matchAllowedOption(rawStr, spec.options, false);
@@ -1109,7 +1575,7 @@ export function mapAiAttributeValuesToSpecs(
       if (matched) {
         mappedAttributes[spec.name] = matched;
       }
-    } else if (rawStr) {
+    } else if (rawStr && !JUNK_TEXT_VALUE_RE.test(rawStr)) {
       mappedAttributes[spec.name] = rawStr.slice(0, 500);
     }
   }
@@ -1117,12 +1583,37 @@ export function mapAiAttributeValuesToSpecs(
   return mappedAttributes;
 }
 
+function formatCompactAttributeLine(attr: MarketplaceAttribute, hintText: string): string {
+  const maxOpts = attr.required ? 50 : 25;
+  const tag = attr.required ? 'REQUIRED' : 'optional';
+  const base = `- ${attr.name} ("${attr.label}") [${tag}, ${attr.inputType}]`;
+  if (!Array.isArray(attr.options) || attr.options.length === 0) return base;
+  const picked = selectPromptOptions(attr.options, hintText, maxOpts);
+  const more = attr.options.length > picked.length ? ` (+${attr.options.length - picked.length} more)` : '';
+  return `${base} options: ${picked.join(' | ')}${more}`;
+}
+
+function hasScalarValue(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  return String(value).trim() !== '';
+}
+
 export async function fillMarketplaceListingFieldsWithGemini(params: {
   uid: string;
   product: Pick<
     UniversalProduct,
-    'name' | 'description' | 'brand' | 'sku' | 'price' | 'currency' | 'stockQuantity' | 'weight' | 'dimensions' | 'attributes' | 'aiMetadata'
-  >;
+    'name' | 'description' | 'brand' | 'sku' | 'price' | 'currency' | 'stockQuantity' | 'weight' | 'dimensions' | 'attributes'
+  > & {
+    aiMetadata?: {
+      highlights?: string[];
+      keyFeatures?: string[];
+      visibleCharacteristics?: string[];
+      searchKeywords?: string[];
+      rawSupplierInfo?: string;
+    };
+  };
   imageRefs?: string[];
   categoryName: string;
   attributes: MarketplaceAttribute[];
@@ -1130,12 +1621,19 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
   existingValues?: Record<string, string | number | boolean>;
 }): Promise<AiFillListingFieldsResult> {
   const ai = getGeminiClient();
-  const imageParts = await loadImageInputParts(params.imageRefs || [], params.uid, 2);
+  const imageParts = await loadImageInputParts(params.imageRefs || [], params.uid, 4);
+  const meta = params.product.aiMetadata;
 
   const hintText = [
     params.product.name,
     params.product.brand,
+    params.categoryName,
     params.product.description,
+    ...(meta?.highlights || []),
+    ...(meta?.keyFeatures || []),
+    ...(meta?.visibleCharacteristics || []),
+    ...(meta?.searchKeywords || []),
+    meta?.rawSupplierInfo || '',
     JSON.stringify(params.product.attributes || {}),
     JSON.stringify(params.existingValues || {}),
   ]
@@ -1144,133 +1642,262 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
 
   const prioritizedAttrs = params.attributes
     .filter((attr) => !CORE_LISTING_ATTR_KEYS_LOWER.has(attr.name.trim().toLowerCase()))
-    .sort((a, b) => Number(Boolean(b.required)) - Number(Boolean(a.required)));
+    .sort((a, b) => Number(Boolean(b.required)) - Number(Boolean(a.required)))
+    .slice(0, 100);
 
-  const targetAttrs = prioritizedAttrs.slice(0, 80).map((attr) => ({
-    name: attr.name,
-    label: attr.label,
-    required: attr.required,
-    inputType: attr.inputType,
-    options: attr.options ? selectPromptOptions(attr.options, hintText, 80) : undefined,
-  }));
+  const attrLines = prioritizedAttrs.map((attr) => formatCompactAttributeLine(attr, hintText));
 
-  const promptText = [
-    `Fill all ${params.marketplaceLabel} listing fields and category attributes for the product below.`,
-    'Use Google Search to look up any missing factual details (weight, package dimensions, materials, specs, battery/flammable/liquid status, brand) before falling back to safe defaults.',
+  const currentWeightKg = parseWeightKg(params.product.weight);
+  const dimUnit = params.product.dimensions?.unit || 'cm';
+  const currentLengthCm = parseDimensionCm(
+    params.product.dimensions?.length ? `${params.product.dimensions.length} ${dimUnit}` : 0
+  );
+  const currentWidthCm = parseDimensionCm(
+    params.product.dimensions?.width ? `${params.product.dimensions.width} ${dimUnit}` : 0
+  );
+  const currentHeightCm = parseDimensionCm(
+    params.product.dimensions?.height ? `${params.product.dimensions.height} ${dimUnit}` : 0
+  );
+
+  const hasAllDims = currentLengthCm > 0 && currentWidthCm > 0 && currentHeightCm > 0;
+  const existingBrand = params.product.brand?.trim() || '';
+  const existingSku = params.product.sku?.trim() || '';
+
+  const productContextLines = [
     `Selected Category: ${params.categoryName}`,
-    '',
     `Product Name: ${params.product.name}`,
-    params.product.brand ? `Brand: ${params.product.brand}` : '',
-    params.product.sku ? `SKU: ${params.product.sku}` : '',
+    `Brand: ${existingBrand || 'MISSING — provide detected brand or "No Brand"'}`,
+    `SKU: ${existingSku || 'MISSING — generate a short uppercase alphanumeric sellerSku (e.g. BRD-ITEM-001)'}`,
     params.product.price ? `Price: ${params.product.currency || 'PKR'} ${params.product.price}` : '',
-    params.product.weight ? `Current Weight (kg): ${params.product.weight}` : '',
-    params.product.dimensions
-      ? `Current Dimensions: ${params.product.dimensions.length}x${params.product.dimensions.width}x${params.product.dimensions.height} ${params.product.dimensions.unit}`
+    currentWeightKg > 0
+      ? `Current Package Weight (kg): ${currentWeightKg}`
+      : 'Package Weight (kg): MISSING — MUST return a realistic packed shipping parcel weight in kg (plain number > 0, NEVER 0 or null).',
+    hasAllDims
+      ? `Current Package Dimensions (cm): ${currentLengthCm} x ${currentWidthCm} x ${currentHeightCm}`
+      : `Package Dimensions (cm): MISSING (L=${currentLengthCm || 'missing'}, W=${currentWidthCm || 'missing'}, H=${currentHeightCm || 'missing'}) — MUST return realistic packed shipping-box packageLength, packageWidth, packageHeight in cm (plain numbers > 0, NEVER 0 or null).`,
+    params.product.description ? `Description:\n${params.product.description.slice(0, 2500)}` : '',
+    meta?.highlights?.length ? `Highlights: ${JSON.stringify(meta.highlights)}` : '',
+    meta?.keyFeatures?.length ? `Key Features: ${JSON.stringify(meta.keyFeatures)}` : '',
+    meta?.visibleCharacteristics?.length
+      ? `Visible Characteristics: ${JSON.stringify(meta.visibleCharacteristics)}`
       : '',
-    params.product.description ? `Description:\n${params.product.description.slice(0, 2000)}` : '',
-    params.product.aiMetadata?.highlights?.length
-      ? `Highlights: ${JSON.stringify(params.product.aiMetadata.highlights)}`
+    meta?.searchKeywords?.length ? `Search Keywords: ${JSON.stringify(meta.searchKeywords)}` : '',
+    meta?.rawSupplierInfo?.trim()
+      ? `Raw Supplier Info:\n${meta.rawSupplierInfo.trim().slice(0, 3000)}`
       : '',
     params.product.attributes && Object.keys(params.product.attributes).length > 0
-      ? `Existing Product Attributes: ${JSON.stringify(params.product.attributes).slice(0, 1500)}`
+      ? `Existing Product Attributes: ${JSON.stringify(params.product.attributes).slice(0, 2000)}`
       : '',
     params.existingValues && Object.keys(params.existingValues).length > 0
-      ? `Current Form Values: ${JSON.stringify(params.existingValues).slice(0, 1500)}`
+      ? `Already-Filled Form Values: ${JSON.stringify(params.existingValues).slice(0, 2000)}`
       : '',
+  ].filter(Boolean);
+
+  const promptText = [
+    `Fill the MAXIMUM POSSIBLE accurate ${params.marketplaceLabel} listing fields and category attributes for the product below.`,
+    'Inspect ALL attached images carefully (including packaging/back labels for weight, dimensions, capacity, ingredients, model, and ports) AND use Google Search to look up official specs.',
     '',
-    'Marketplace Category Attributes to fill (for each entry in attributeValues, set "name" to the EXACT attribute "name" key below — NOT "label". When "options" are provided, return an EXACT option string. Fill EVERY required=true attribute AND every relevant optional attribute you can determine from the title, description, images, or web search):',
-    JSON.stringify(targetAttrs),
-  ]
-    .filter(Boolean)
-    .join('\n');
+    'CRITICAL RULES:',
+    '1. Output "listingFields" FIRST and completely: urduName (natural Urdu script), brand (or "No Brand"), sellerSku, description, highlights (3 to 6 concise bullets), packageWeight (kg, plain number strictly > 0), packageLength/packageWidth/packageHeight (cm, plain numbers strictly > 0), productVolume (e.g. "250 ml" for liquids/containers or ""), and dangerousGoods ("None" or comma-separated subset of Battery, Flammable, Liquid).',
+    '2. PACKAGE WEIGHT & DIMENSIONS ARE MANDATORY: If exact retail box specs are not listed online, estimate a realistic PACKED shipping parcel weight (kg) and box length/width/height (cm, including protective packaging) for this exact product type and size. NEVER return 0, null, or omit packageWeight, packageLength, packageWidth, or packageHeight.',
+    '3. MAXIMUM ATTRIBUTE COVERAGE: In "attributeValues", fill 100% of [REQUIRED] attributes AND as many [optional] attributes as can be accurately inferred from the images, title, description, highlights, category, or Google Search (e.g. color, material, model, power/connectivity, compatible model, gender/age group, occasion, pattern, warranty type, what is in the box, pack size, capacity, features).',
+    '4. For each entry in "attributeValues", set "name" to the EXACT key before ("Label") — NOT the label. When "options:" are listed, pick an EXACT option string from that list. Do NOT emit placeholder text like "N/A", "Unknown", or "null".',
+    '5. NEVER invent certifications (FDA, CE, ISO, RoHS, PTA approved, Halal) unless visibly printed or verified.',
+    '',
+    ...productContextLines,
+    '',
+    attrLines.length > 0
+      ? `Marketplace Category Attributes (${attrLines.length} total — fill every [REQUIRED] and maximum possible [optional]):\n${attrLines.join('\n')}`
+      : 'No extra category attributes were provided — focus on filling every field inside listingFields accurately, including packageWeight, packageLength, packageWidth, and packageHeight.',
+  ].join('\n');
 
   const schema = {
     type: 'object',
     properties: {
-      attributeValues: {
-        type: 'array',
-        description: 'One entry per filled marketplace attribute.',
-        items: {
-          type: 'object',
-          properties: {
-            name: { type: 'string' },
-            value: { type: 'string' },
-          },
-          required: ['name', 'value'],
-        },
-      },
       listingFields: {
         type: 'object',
+        description: 'Core Daraz listing & shipping parcel fields. ALWAYS emit first with strictly positive shipping numbers.',
         properties: {
+          packageWeight: { type: 'number', description: 'Packed shipping parcel weight in kg (strictly > 0, e.g. 0.45, NEVER 0).' },
+          packageLength: { type: 'number', description: 'Packed shipping parcel length in cm (strictly > 0, e.g. 20, NEVER 0).' },
+          packageWidth: { type: 'number', description: 'Packed shipping parcel width in cm (strictly > 0, e.g. 14, NEVER 0).' },
+          packageHeight: { type: 'number', description: 'Packed shipping parcel height in cm (strictly > 0, e.g. 8, NEVER 0).' },
           listingTitle: { type: 'string' },
-          urduName: { type: 'string', description: 'Product name in Urdu script.' },
+          urduName: { type: 'string', description: 'Natural product name in Urdu script.' },
           brand: { type: 'string', description: 'Brand name or "No Brand".' },
+          sellerSku: { type: 'string', description: 'Short uppercase alphanumeric seller SKU.' },
           description: { type: 'string' },
           highlights: { type: 'array', items: { type: 'string' } },
-          packageWeight: { type: 'number', description: 'Packed parcel weight in kg (> 0).' },
-          packageLength: { type: 'number', description: 'Packed parcel length in cm (> 0).' },
-          packageWidth: { type: 'number', description: 'Packed parcel width in cm (> 0).' },
-          packageHeight: { type: 'number', description: 'Packed parcel height in cm (> 0).' },
-          productVolume: { type: 'string', description: 'Optional volume (e.g. "500 ml") or "".' },
+          productVolume: { type: 'string', description: 'Liquid/container volume (e.g. "500 ml") or "".' },
           dangerousGoods: {
             type: 'string',
             description: '"None" or comma-separated subset of: Battery, Flammable, Liquid.',
           },
-          sellerSku: { type: 'string' },
         },
         required: [
+          'packageWeight',
+          'packageLength',
+          'packageWidth',
+          'packageHeight',
           'listingTitle',
           'urduName',
           'brand',
           'description',
           'highlights',
-          'packageWeight',
-          'packageLength',
-          'packageWidth',
-          'packageHeight',
           'dangerousGoods',
         ],
       },
+      attributeValues: {
+        type: 'array',
+        description: 'One entry per filled marketplace category attribute (all required + maximum possible optional).',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'Exact attribute key (before the label).' },
+            value: { type: 'string', description: 'Exact option string when options are provided, otherwise concise factual value.' },
+          },
+          required: ['name', 'value'],
+        },
+      },
     },
-    required: ['attributeValues', 'listingFields'],
+    required: ['listingFields', 'attributeValues'],
   };
 
   const input: InteractionInputPart[] = [...imageParts, { type: 'text', text: promptText }];
   const { text, modelUsed, webSources } = await runJsonInteractionWithFallback(ai, {
     input,
     systemInstruction:
-      'You are an expert Daraz & multi-marketplace listing specialist. Fill all required category attributes using exact allowed dropdown options and accurate product data from images and Google Search.',
+      'You are a senior Daraz Pakistan & multi-marketplace catalog specialist. Always populate packed shipping weight (kg) and length/width/height (cm) as strictly positive numbers (researched or realistic parcel estimates), fill every required attribute using exact allowed dropdown options, and fill the maximum possible number of accurate optional attributes without inventing certifications.',
     schema,
     useGoogleSearch: true,
-    timeoutMs: 60_000,
+    timeoutMs: 90_000,
     thinkingLevel: 'low',
   });
 
-  const parsed = parseLooseGeminiJson<{
-    attributeValues?: Array<{ name?: string; value?: unknown }>;
-    listingFields?: Record<string, unknown>;
-  }>(text);
+  const parsed = parseLooseGeminiJson<Record<string, unknown>>(text);
+  const rawAttrEntries = parsed.attributeValues ?? parsed.attribute_values ?? parsed.attributes;
+  const mappedAttributes = mapAiAttributeValuesToSpecs(params.attributes, rawAttrEntries);
+  const listingFields = extractListingFieldsFromAiResponse(parsed, rawAttrEntries);
 
-  const mappedAttributes = mapAiAttributeValuesToSpecs(params.attributes, parsed.attributeValues);
+  // Single bounded follow-up pass if mandatory shipping specs, required attributes, or too many attributes remain blank
+  const needWeight = currentWeightKg <= 0 && !(listingFields.packageWeight && listingFields.packageWeight > 0);
+  const needLength = currentLengthCm <= 0 && !(listingFields.packageLength && listingFields.packageLength > 0);
+  const needWidth = currentWidthCm <= 0 && !(listingFields.packageWidth && listingFields.packageWidth > 0);
+  const needHeight = currentHeightCm <= 0 && !(listingFields.packageHeight && listingFields.packageHeight > 0);
+  const missingShipping = needWeight || needLength || needWidth || needHeight;
 
-  const lf = parsed.listingFields && typeof parsed.listingFields === 'object' ? parsed.listingFields : {};
+  const isAttrFilled = (attrName: string): boolean =>
+    hasScalarValue(mappedAttributes[attrName]) || hasScalarValue(params.existingValues?.[attrName]);
+
+  const missingRequired = prioritizedAttrs.filter((a) => a.required && !isAttrFilled(a.name));
+  const missingOptional = prioritizedAttrs.filter((a) => !a.required && !isAttrFilled(a.name));
+  const filledAttrCount = prioritizedAttrs.length - missingRequired.length - missingOptional.length;
+  const lowOptionalCoverage =
+    prioritizedAttrs.length >= 4 && filledAttrCount < Math.min(4, Math.ceil(prioritizedAttrs.length * 0.25));
+
+  if (missingShipping || missingRequired.length > 0 || lowOptionalCoverage) {
+    try {
+      const retryAttrs = [
+        ...missingRequired,
+        ...missingOptional.slice(0, Math.max(0, 40 - missingRequired.length)),
+      ];
+      const retryAttrLines = retryAttrs.map((attr) => formatCompactAttributeLine(attr, hintText));
+      const missingDimLabels = [
+        needWeight ? 'packageWeight (kg, strictly > 0)' : '',
+        needLength ? 'packageLength (cm, strictly > 0)' : '',
+        needWidth ? 'packageWidth (cm, strictly > 0)' : '',
+        needHeight ? 'packageHeight (cm, strictly > 0)' : '',
+      ].filter(Boolean);
+
+      const retryPrompt = [
+        'Your previous response left some required shipping fields or category attributes blank. Complete ONLY the missing items listed below for this product.',
+        `Product: ${params.product.name}${existingBrand ? ` (${existingBrand})` : ''}`,
+        `Category: ${params.categoryName}`,
+        params.product.description ? `Summary: ${params.product.description.slice(0, 1200)}` : '',
+        meta?.highlights?.length ? `Highlights: ${meta.highlights.slice(0, 6).join(' | ')}` : '',
+        '',
+        missingDimLabels.length > 0
+          ? `MISSING SHIPPING PARCEL FIELDS (MUST return realistic positive numbers for a packed shipping parcel — NEVER 0 or null): ${missingDimLabels.join(', ')}`
+          : '',
+        retryAttrLines.length > 0
+          ? `MISSING ATTRIBUTES (fill EVERY [REQUIRED] and as many accurate [optional] as possible; use exact option strings):\n${retryAttrLines.join('\n')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const retrySchema = {
+        type: 'object',
+        properties: {
+          packageWeight: { type: 'number', description: 'Packed shipping parcel weight in kg (strictly > 0).' },
+          packageLength: { type: 'number', description: 'Packed shipping parcel length in cm (strictly > 0).' },
+          packageWidth: { type: 'number', description: 'Packed shipping parcel width in cm (strictly > 0).' },
+          packageHeight: { type: 'number', description: 'Packed shipping parcel height in cm (strictly > 0).' },
+          attributeValues: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                value: { type: 'string' },
+              },
+              required: ['name', 'value'],
+            },
+          },
+        },
+        required: [
+          ...(missingDimLabels.length > 0
+            ? ['packageWeight', 'packageLength', 'packageWidth', 'packageHeight']
+            : []),
+          'attributeValues',
+        ],
+      };
+
+      const retryInput: InteractionInputPart[] = [
+        ...imageParts.slice(0, 1),
+        { type: 'text', text: retryPrompt },
+      ];
+      const retryOut = await runJsonInteractionWithFallback(ai, {
+        input: retryInput,
+        systemInstruction:
+          'You are completing missing Daraz listing fields. Always give realistic positive packed shipping weight (kg) and dimensions (cm) when requested (never 0), and return exact allowed dropdown options for category attributes.',
+        schema: retrySchema,
+        useGoogleSearch: false,
+        timeoutMs: 40_000,
+        thinkingLevel: 'low',
+      });
+
+      const retryParsed = parseLooseGeminiJson<Record<string, unknown>>(retryOut.text);
+      const retryRawAttrs = retryParsed.attributeValues ?? retryParsed.attribute_values ?? retryParsed.attributes;
+      const retryFields = extractListingFieldsFromAiResponse(retryParsed, retryRawAttrs);
+
+      if (!listingFields.packageWeight && retryFields.packageWeight) listingFields.packageWeight = retryFields.packageWeight;
+      if (!listingFields.packageLength && retryFields.packageLength) listingFields.packageLength = retryFields.packageLength;
+      if (!listingFields.packageWidth && retryFields.packageWidth) listingFields.packageWidth = retryFields.packageWidth;
+      if (!listingFields.packageHeight && retryFields.packageHeight) listingFields.packageHeight = retryFields.packageHeight;
+      if (!listingFields.urduName && retryFields.urduName) listingFields.urduName = retryFields.urduName;
+      if (!listingFields.brand && retryFields.brand) listingFields.brand = retryFields.brand;
+      if (!listingFields.productVolume && retryFields.productVolume) listingFields.productVolume = retryFields.productVolume;
+      if (!listingFields.dangerousGoods && retryFields.dangerousGoods) listingFields.dangerousGoods = retryFields.dangerousGoods;
+      if (!listingFields.sellerSku && retryFields.sellerSku) listingFields.sellerSku = retryFields.sellerSku;
+
+      const retryMapped = mapAiAttributeValuesToSpecs(retryAttrs, retryRawAttrs);
+      for (const [k, v] of Object.entries(retryMapped)) {
+        if (!hasScalarValue(mappedAttributes[k])) {
+          mappedAttributes[k] = v;
+        }
+      }
+    } catch (retryErr) {
+      const msg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+      console.warn(`AI fill follow-up pass skipped after error: ${msg.slice(0, 180)}`);
+    }
+  }
 
   return {
     mappedAttributes,
     listingFields: {
-      listingTitle: typeof lf.listingTitle === 'string' ? lf.listingTitle.trim() : undefined,
-      urduName: typeof lf.urduName === 'string' ? lf.urduName.trim() : undefined,
-      brand: typeof lf.brand === 'string' ? lf.brand.trim() : undefined,
-      description: typeof lf.description === 'string' ? lf.description.trim() : undefined,
-      highlights: toCleanStringArray(lf.highlights, 10),
-      packageWeight: toPositiveNumber(lf.packageWeight, 3) || undefined,
-      packageLength: toPositiveNumber(lf.packageLength, 1) || undefined,
-      packageWidth: toPositiveNumber(lf.packageWidth, 1) || undefined,
-      packageHeight: toPositiveNumber(lf.packageHeight, 1) || undefined,
-      productVolume: typeof lf.productVolume === 'string' ? lf.productVolume.trim().slice(0, 80) : undefined,
-      dangerousGoods:
-        typeof lf.dangerousGoods === 'string' ? normalizeDangerousGoods(lf.dangerousGoods) : 'None',
-      sellerSku: typeof lf.sellerSku === 'string' ? lf.sellerSku.trim().slice(0, 60) : undefined,
+      ...listingFields,
+      dangerousGoods: listingFields.dangerousGoods ?? 'None',
     },
     webSources,
     modelUsed,
@@ -1642,10 +2269,10 @@ export async function refineUserSuggestionsWithGemini(params: {
     highlights: cleanHighlights.length > 0 ? cleanHighlights : params.draft.highlights,
     searchKeywords: cleanKeywords.length > 0 ? cleanKeywords : params.draft.searchKeywords,
     ...(altTexts && altTexts.length > 0 ? { imageAltTexts: altTexts } : {}),
-    packageWeight: toPositiveNumber(parsed.packageWeight, 3) || undefined,
-    packageLength: toPositiveNumber(parsed.packageLength, 1) || undefined,
-    packageWidth: toPositiveNumber(parsed.packageWidth, 1) || undefined,
-    packageHeight: toPositiveNumber(parsed.packageHeight, 1) || undefined,
+    packageWeight: parseWeightKg(parsed.packageWeight) || undefined,
+    packageLength: parseDimensionCm(parsed.packageLength) || undefined,
+    packageWidth: parseDimensionCm(parsed.packageWidth) || undefined,
+    packageHeight: parseDimensionCm(parsed.packageHeight) || undefined,
     productVolume:
       typeof parsed.productVolume === 'string' && parsed.productVolume.trim()
         ? parsed.productVolume.trim().slice(0, 80)

@@ -629,6 +629,13 @@ export interface ValidatedFillListingFieldsBody {
     weight: number;
     dimensions: { length: number; width: number; height: number; unit: 'cm' | 'in' | 'mm' };
     attributes: Record<string, string | number | boolean>;
+    aiMetadata?: {
+      highlights?: string[];
+      keyFeatures?: string[];
+      visibleCharacteristics?: string[];
+      searchKeywords?: string[];
+      rawSupplierInfo?: string;
+    };
   };
   attributes: Array<{
     name: string;
@@ -676,20 +683,45 @@ export function validateFillListingFieldsBody(
   const weight = readOptionalFiniteNumber(body.product, 'weight', 0);
   if (!weight.ok) return weight;
 
-  const prodAttrs = readScalarRecord(body.product.attributes, 'product.attributes', 60, 1000);
+  const prodAttrs = readScalarRecord(body.product.attributes, 'product.attributes', 80, 1000);
   if (!prodAttrs.ok) return prodAttrs;
-  const existingValues = readScalarRecord(body.existingValues, 'existingValues', 100, 1000);
+  const existingValues = readScalarRecord(body.existingValues, 'existingValues', 120, 1000);
   if (!existingValues.ok) return existingValues;
+
+  let aiMetadata: ValidatedFillListingFieldsBody['product']['aiMetadata'];
+  if (body.product.aiMetadata !== undefined && body.product.aiMetadata !== null) {
+    if (!isPlainObject(body.product.aiMetadata)) {
+      return { ok: false, status: 400, error: 'Field "product.aiMetadata" must be an object.' };
+    }
+    const rawMeta = body.product.aiMetadata;
+    const highlights = readOptionalStringArray(rawMeta, 'highlights', 20, 400);
+    if (!highlights.ok) return highlights;
+    const keyFeatures = readOptionalStringArray(rawMeta, 'keyFeatures', 20, 400);
+    if (!keyFeatures.ok) return keyFeatures;
+    const visibleCharacteristics = readOptionalStringArray(rawMeta, 'visibleCharacteristics', 20, 300);
+    if (!visibleCharacteristics.ok) return visibleCharacteristics;
+    const searchKeywords = readOptionalStringArray(rawMeta, 'searchKeywords', 30, 120);
+    if (!searchKeywords.ok) return searchKeywords;
+    const rawSupplierInfo = readOptionalString(rawMeta, 'rawSupplierInfo', 4000);
+    if (!rawSupplierInfo.ok) return rawSupplierInfo;
+    aiMetadata = {
+      ...(highlights.value.length > 0 ? { highlights: highlights.value } : {}),
+      ...(keyFeatures.value.length > 0 ? { keyFeatures: keyFeatures.value } : {}),
+      ...(visibleCharacteristics.value.length > 0 ? { visibleCharacteristics: visibleCharacteristics.value } : {}),
+      ...(searchKeywords.value.length > 0 ? { searchKeywords: searchKeywords.value } : {}),
+      ...(rawSupplierInfo.value?.trim() ? { rawSupplierInfo: rawSupplierInfo.value.trim() } : {}),
+    };
+  }
 
   const rawDims = isPlainObject(body.product.dimensions) ? body.product.dimensions : {};
   const dimUnit = rawDims.unit === 'in' || rawDims.unit === 'mm' ? rawDims.unit : 'cm';
 
-  const imageRefs = validateOwnedImageRefs(body.imageRefs ?? body.product.images, uid, 2);
+  const imageRefs = validateOwnedImageRefs(body.imageRefs ?? body.product.images, uid, 4);
   if (!imageRefs.ok) return imageRefs;
 
   const attributes: ValidatedFillListingFieldsBody['attributes'] = [];
   if (Array.isArray(body.attributes)) {
-    for (const raw of body.attributes.slice(0, 80)) {
+    for (const raw of body.attributes.slice(0, 100)) {
       if (!isPlainObject(raw)) continue;
       const attrName = typeof raw.name === 'string' ? raw.name.trim().slice(0, 80) : '';
       if (!attrName) continue;
@@ -736,6 +768,7 @@ export function validateFillListingFieldsBody(
           unit: dimUnit,
         },
         attributes: prodAttrs.value,
+        ...(aiMetadata ? { aiMetadata } : {}),
       },
       attributes,
       existingValues: existingValues.value,

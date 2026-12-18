@@ -28,8 +28,12 @@ import {
   GEMINI_PRIMARY_MODEL,
   executeWithGeminiFallback,
   extractInteractionText,
+  extractListingFieldsFromAiResponse,
   getGeminiModelOrder,
   mapAiAttributeValuesToSpecs,
+  parseCombinedDimensionsCm,
+  parseDimensionCm,
+  parseWeightKg,
   resetGeminiModelCooldownsForTesting,
   resolveSelectedCategoryCandidate,
   safeParseGeminiJson,
@@ -43,9 +47,12 @@ import {
   readOwnedMediaRef,
   resolveMediaStorageConfig,
   saveUploadedBase64Image,
+  saveUploadedVideoBuffer,
   setMediaStorageProviderForTesting,
 } from '../server/services/mediaStorage.ts';
+import { buildDarazCreateProductXml } from '../server/adapters/DarazAdapter.ts';
 import { buildApiUrl, resolveApiBaseUrl } from '../src/lib/apiBaseUrl.ts';
+import { isValidProductVideoRef } from '../src/lib/darazFields.ts';
 
 const VALID_PNG_BYTES = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -201,6 +208,70 @@ describe('Media storage ownership, validation, and backend config', () => {
 
     const spoofed = `data:image/png;base64,${Buffer.from('not-a-png-file-at-all').toString('base64')}`;
     await assert.rejects(() => saveUploadedBase64Image('user_a', spoofed), /magic|match/i);
+
+    // Valid MP4 (ftyp box) & WebM (EBML header) uploads, isolation, and AI-image block
+    const validMp4 = Buffer.from([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32,
+      0x00, 0x00, 0x00, 0x00, 0x6d, 0x70, 0x34, 0x32, 0x69, 0x73, 0x6f, 0x6d,
+    ]);
+    const savedMp4 = await saveUploadedVideoBuffer('user_a', validMp4, 'video/mp4; codecs="avc1"');
+    assert.equal(savedMp4.mimeType, 'video/mp4');
+    assert.match(savedMp4.url, /^\/api\/media\/user_a\/vid_.*\.mp4$/);
+    assert.equal((await readOwnedMediaRef(savedMp4.url, 'user_a')).mimeType, 'video/mp4');
+    assert.equal(await readMediaReferenceForAi(savedMp4.url, 'user_a'), null);
+    await assert.rejects(() => readOwnedMediaRef(savedMp4.url, 'user_b'), /Forbidden:/);
+
+    const validWebm = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01]);
+    const savedWebm = await saveUploadedVideoBuffer('user_a', validWebm, 'video/webm');
+    assert.equal(savedWebm.mimeType, 'video/webm');
+    assert.match(savedWebm.url, /\.webm$/);
+
+    await assert.rejects(
+      () => saveUploadedVideoBuffer('user_a', Buffer.from('not-a-real-mp4-video'), 'video/mp4'),
+      /match/i
+    );
+    await assert.rejects(() => saveUploadedVideoBuffer('user_a', validMp4, 'video/avi'), /Unsupported/i);
+    await assert.rejects(() => saveUploadedVideoBuffer('user_a', Buffer.alloc(0), 'video/mp4'), /Video size/i);
+
+    assert.equal(isValidProductVideoRef(''), true);
+    assert.equal(isValidProductVideoRef(savedMp4.url), true);
+    assert.equal(isValidProductVideoRef('https://cdn.example.com/demo.mp4'), true);
+    assert.equal(isValidProductVideoRef('javascript:alert(1)'), false);
+    assert.equal(isValidProductVideoRef('data:video/mp4;base64,AAAA'), false);
+    assert.equal(isValidProductVideoRef('/api/media/user_a/..%2Fvid.mp4'), false);
+    assert.equal(isValidProductVideoRef('/api/media/user_a/pic.png'), false);
+
+    // Private /api/media/ video path must not leak into Daraz XML
+    const xml = buildDarazCreateProductXml({
+      product: {
+        id: 'p1',
+        ownerId: 'user_a',
+        name: 'Demo Item',
+        description: 'Desc',
+        images: ['https://sg-live.slatic.net/p/a.jpg'],
+        brand: 'No Brand',
+        sku: 'SKU-1',
+        price: 500,
+        currency: 'PKR',
+        stockQuantity: 3,
+        weight: 0.4,
+        dimensions: { length: 15, width: 10, height: 5, unit: 'cm' },
+        category: '',
+        attributes: { videoUrl: savedMp4.url },
+        variants: [],
+        status: 'ready',
+      },
+      mappedCategoryId: '101',
+      mappedCategoryName: 'Cat',
+      mappedAttributes: { video: savedMp4.url, color_family: 'Black' },
+      listingTitle: 'Demo Item',
+      listingPrice: 500,
+      listingStock: 3,
+      uploadedImageUrls: ['https://sg-live.slatic.net/p/a.jpg'],
+    });
+    assert.equal(xml.includes('/api/media/'), false);
+    assert.equal(xml.includes('<video>'), false);
+    assert.equal(xml.includes('<color_family>Black</color_family>'), true);
   });
 
   it('requires bucket for gcs backend, reports Cloud Run warning on local, and delegates to GCS provider', async () => {
@@ -486,6 +557,90 @@ describe('Frontend API base URL resolution and Gemini JSON parsing', () => {
     assert.equal(mapped.battery_mah, 5000);
     assert.equal(mapped.waterproof, true);
     assert.equal(mapped.fit_note, undefined);
+
+    // Weight & dimension unit parsing (kg / cm)
+    assert.equal(parseWeightKg('450 g'), 0.45);
+    assert.equal(parseWeightKg('1.5 kg'), 1.5);
+    assert.equal(parseWeightKg('400-500 grams'), 0.5);
+    assert.equal(parseWeightKg('16 oz'), 0.454);
+    assert.equal(parseWeightKg('1 lb'), 0.454);
+    assert.equal(parseWeightKg('~0.35'), 0.35);
+    assert.equal(parseWeightKg('unknown'), 0);
+
+    assert.equal(parseDimensionCm('20 cm'), 20);
+    assert.equal(parseDimensionCm('120 mm'), 12);
+    assert.equal(parseDimensionCm('10 in'), 25.4);
+    assert.equal(parseDimensionCm('0.3 m'), 30);
+    assert.deepEqual(parseCombinedDimensionsCm('120 × 80 × 40 mm'), { length: 12, width: 8, height: 4 });
+    assert.deepEqual(parseCombinedDimensionsCm({ length: 10, width: 5, height: 2, unit: 'in' }), {
+      length: 25.4,
+      width: 12.7,
+      height: 5.1,
+    });
+
+    // Flexible listingFields extraction (snake_case, top-level, unit strings, combined dims, attributeValues fallback)
+    const extracted = extractListingFieldsFromAiResponse(
+      {
+        listing_fields: {
+          package_weight: '350 g',
+          dimensions: '20 x 14 x 8 cm',
+          urdu_name: 'وائرلیس ایئربڈز',
+          dangerous_goods: 'Contains battery',
+          highlights: '• Clear bass\n• Fast charging',
+        },
+        brand: 'SoundCore',
+      },
+      { seller_sku: 'SND-EB-01' }
+    );
+    assert.equal(extracted.packageWeight, 0.35);
+    assert.equal(extracted.packageLength, 20);
+    assert.equal(extracted.packageWidth, 14);
+    assert.equal(extracted.packageHeight, 8);
+    assert.equal(extracted.urduName, 'وائرلیس ایئربڈز');
+    assert.equal(extracted.brand, 'SoundCore');
+    assert.equal(extracted.dangerousGoods, 'Battery');
+    assert.equal(extracted.sellerSku, 'SND-EB-01');
+    assert.deepEqual(extracted.highlights, ['Clear bass', 'Fast charging']);
+
+    const fromAttrs = extractListingFieldsFromAiResponse({}, [
+      { key: 'package_weight', val: '0.8 kg' },
+      { key: 'package_length', val: '18 cm' },
+      { key: 'package_width', val: '12 cm' },
+      { key: 'package_height', val: '60 mm' },
+    ]);
+    assert.equal(fromAttrs.packageWeight, 0.8);
+    assert.equal(fromAttrs.packageLength, 18);
+    assert.equal(fromAttrs.packageWidth, 12);
+    assert.equal(fromAttrs.packageHeight, 6);
+
+    // Object-map attributeValues, key/val aliases, synonyms, negation guard, numeric unit conversion, junk filter
+    const mappedObj = mapAiAttributeValuesToSpecs(
+      [
+        { name: 'port_type', label: 'Port Type', required: false, inputType: 'select', options: ['USB-C', 'Micro USB'] },
+        { name: 'color_family', label: 'Color', required: false, inputType: 'select', options: ['Gray', 'Multicolor'] },
+        { name: 'warranty_type', label: 'Warranty', required: false, inputType: 'select', options: ['No Warranty', 'Local Seller Warranty'] },
+        { name: 'item_weight_kg', label: 'Item Weight (kg)', required: false, inputType: 'number' },
+        { name: 'cable_length_cm', label: 'Cable Length (cm)', required: false, inputType: 'number' },
+        { name: 'model_code', label: 'Model Code', required: false, inputType: 'text' },
+        { name: 'bluetooth_support', label: 'Bluetooth', required: false, inputType: 'boolean' },
+      ],
+      {
+        port_type: 'Type-C',
+        color_family: 'Dark Grey',
+        warranty_type: 'Brand Warranty',
+        item_weight_kg: '250 g',
+        cable_length_cm: '1.5 m',
+        model_code: 'N/A',
+        bluetooth_support: 'Supported',
+      }
+    );
+    assert.equal(mappedObj.port_type, 'USB-C');
+    assert.equal(mappedObj.color_family, 'Gray');
+    assert.equal(mappedObj.warranty_type, undefined); // Must NOT match "No Warranty" for positive "Brand Warranty"
+    assert.equal(mappedObj.item_weight_kg, 0.25);
+    assert.equal(mappedObj.cable_length_cm, 150);
+    assert.equal(mappedObj.model_code, undefined);
+    assert.equal(mappedObj.bluetooth_support, true);
   });
 
   it('routes to gemini-3.5-flash-lite on 429 and auto-resumes gemini-4-hydrogen after cooldown', async () => {

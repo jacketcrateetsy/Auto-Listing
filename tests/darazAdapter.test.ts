@@ -772,4 +772,111 @@ describe('DarazAdapter live and demo operations (mocked network)', () => {
     const battery = res.attributes.find((a) => a.name === 'battery_mah');
     assert.equal(battery?.inputType, 'number');
   });
+
+  it('parses wrapped data, subCategories, alternate keys, string/numeric leaf flags, and deduplicates IDs', () => {
+    const flat = flattenDarazCategoryTree({
+      categories: [
+        {
+          categoryId: '10',
+          categoryName: 'Fashion',
+          leaf: 'false',
+          subCategories: [
+            { id: 100, category_name: 'T-Shirts', leaf: 1 },
+            { category_id: 100, name: 'T-Shirts Duplicate', leaf: 'true' },
+            { category_id: 101, enName: 'Jeans', leaf: '1' },
+          ],
+        },
+      ],
+    });
+    assert.equal(flat.length, 3);
+    assert.deepEqual(flat[1], {
+      id: '100',
+      name: 'T-Shirts',
+      path: 'Fashion > T-Shirts',
+      leaf: true,
+    });
+    assert.equal(flat[2].id, '101');
+    assert.equal(flat[2].leaf, true);
+
+    const byId = searchDarazCategories(flat, '101');
+    assert.equal(byId[0]?.id, '101');
+  });
+
+  it('never caches empty live category responses and retries with language_code=en_US before throwing', async () => {
+    let calls = 0;
+    mock.method(globalThis, 'fetch', async () => {
+      calls += 1;
+      return jsonResponse({ code: '0', data: [] });
+    });
+
+    await assert.rejects(
+      () => adapter.fetchCategories(makeCtx(), ''),
+      /returned 0 categories/i
+    );
+    assert.equal(calls, 2);
+
+    // Subsequent call must still hit fetch (empty result was not cached)
+    mock.restoreAll();
+    mock.method(dns, 'lookup', (async () => [{ address: '93.184.216.34', family: 4 }]) as unknown as typeof dns.lookup);
+    mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+      const url = String(input);
+      assert.ok(url.startsWith('https://api.daraz.pk/rest/category/tree/get'));
+      return jsonResponse({
+        code: '0',
+        data: [{ category_id: 501, name: 'Chargers', leaf: true }],
+      });
+    });
+
+    const recovered = await adapter.fetchCategories(
+      makeCtx({ apiBaseUrl: 'https://api.daraz.pk', appKey: '  123456  ' }, { appSecret: '  secret_val  ' }),
+      ''
+    );
+    assert.equal(recovered.categories.length, 1);
+    assert.equal(recovered.categories[0].id, '501');
+  });
+
+  it('retries live fetchCategories without access_token when Daraz rejects an expired token', async () => {
+    const seenTokens: Array<string | null> = [];
+    mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+      const parsed = new URL(String(input));
+      seenTokens.push(parsed.searchParams.get('access_token'));
+      if (parsed.searchParams.get('access_token')) {
+        return jsonResponse({ code: 'IllegalAccessToken', message: 'The access token has expired.' });
+      }
+      return jsonResponse({
+        code: '0',
+        data: [{ category_id: 777, name: 'Smartwatches', leaf: true }],
+      });
+    });
+
+    const res = await adapter.fetchCategories(makeCtx(), 'watch');
+    assert.equal(res.categories.length, 1);
+    assert.equal(res.categories[0].id, '777');
+    assert.equal(seenTokens.length, 2);
+    assert.ok(seenTokens[0]);
+    assert.equal(seenTokens[1], null);
+  });
+
+  it('deduplicates concurrent live fetchCategories calls into a single upstream request', async () => {
+    let fetchCount = 0;
+    mock.method(globalThis, 'fetch', async () => {
+      fetchCount += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      return jsonResponse({
+        code: '0',
+        data: [
+          { category_id: 801, name: 'Earbuds', leaf: true },
+          { category_id: 802, name: 'Keyboards', leaf: true },
+        ],
+      });
+    });
+
+    const [a, b] = await Promise.all([
+      adapter.fetchCategories(makeCtx(), 'earbuds'),
+      adapter.fetchCategories(makeCtx(), 'keyboard'),
+    ]);
+    assert.equal(fetchCount, 1);
+    assert.equal(a.categories[0]?.id, '801');
+    assert.equal(b.categories[0]?.id, '802');
+  });
 });

@@ -134,6 +134,18 @@ export function isDarazSupportedImageRef(ref: string): boolean {
   return trimmed.startsWith('https://');
 }
 
+const SAFE_UPLOADED_VIDEO_REF_RE =
+  /^\/api\/media\/[a-zA-Z0-9_-]{1,128}\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\.(?:mp4|webm|mov|m4v)$/i;
+
+export function isValidProductVideoRef(raw: string): boolean {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('/api/media/')) {
+    return !trimmed.includes('..') && SAFE_UPLOADED_VIDEO_REF_RE.test(trimmed);
+  }
+  return /^https?:\/\//i.test(trimmed);
+}
+
 export interface DarazValidationInput {
   title: string;
   mappedCategoryId: string;
@@ -236,17 +248,17 @@ export function validateDarazListingFields(input: DarazValidationInput): string[
     errors.push('Dangerous Goods selection is required (choose None or applicable hazard).');
   }
 
-  if (input.videoUrl && input.videoUrl.trim() && !/^https?:\/\//i.test(input.videoUrl.trim())) {
-    errors.push('Video URL must start with https:// or http:// (or leave blank).');
+  if (input.videoUrl && input.videoUrl.trim() && !isValidProductVideoRef(input.videoUrl)) {
+    errors.push('Product video must be an uploaded MP4, WebM, or MOV file (or leave blank).');
   }
 
   if (Array.isArray(input.attributes) && input.mappedAttributes) {
     for (const attr of input.attributes) {
       if (!attr.required) continue;
       // Handled directly by dedicated form fields above
-      if (['name', 'description', 'short_description', 'brand'].includes(attr.name)) continue;
-      if (/^package_(weight|length|width|height)$/i.test(attr.name)) continue;
-      if (attr.name === 'SellerSku' || attr.name === 'price' || attr.name === 'quantity') continue;
+      const lowerName = attr.name.trim().toLowerCase();
+      if (['name', 'description', 'short_description', 'brand', 'sellersku', 'price', 'quantity', 'special_price'].includes(lowerName)) continue;
+      if (/^package_(weight|length|width|height)$/.test(lowerName)) continue;
       const val = input.mappedAttributes[attr.name];
       if (val === undefined || val === null || String(val).trim() === '') {
         errors.push(`Required Daraz attribute missing: ${attr.label}`);

@@ -4,6 +4,7 @@ import path from 'path';
 import { getFirebaseServerConfig } from '../auth/verifyFirebaseToken.ts';
 
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB raw (~10.7 MB base64, safely under 15 MB JSON limit)
+export const MAX_VIDEO_BYTES = 25 * 1024 * 1024; // 25 MB raw binary (safely under 32 MB Cloud Run request limit)
 const UPLOAD_ROOT = path.resolve(process.cwd(), '.server-uploads');
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_FILENAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
@@ -38,12 +39,23 @@ const ALLOWED_MIME_TO_EXT: Record<string, string> = {
   'image/gif': 'gif',
 };
 
+const ALLOWED_VIDEO_MIME_TO_EXT: Record<string, string> = {
+  'video/mp4': 'mp4',
+  'video/x-m4v': 'mp4',
+  'video/quicktime': 'mov',
+  'video/webm': 'webm',
+};
+
 const EXT_TO_MIME: Record<string, string> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   png: 'image/png',
   webp: 'image/webp',
   gif: 'image/gif',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  mov: 'video/quicktime',
+  webm: 'video/webm',
 };
 
 function assertValidUid(uid: string): void {
@@ -86,6 +98,37 @@ function hasValidImageMagicBytes(buffer: Buffer, mimeType: string): boolean {
       if (buffer.length < 6) return false;
       const header = buffer.subarray(0, 6).toString('ascii');
       return header === 'GIF87a' || header === 'GIF89a';
+    }
+    default:
+      return false;
+  }
+}
+
+function hasValidVideoMagicBytes(buffer: Buffer, mimeType: string): boolean {
+  if (buffer.length < 4) return false;
+  switch (mimeType) {
+    case 'video/webm':
+      return (
+        buffer[0] === 0x1a &&
+        buffer[1] === 0x45 &&
+        buffer[2] === 0xdf &&
+        buffer[3] === 0xa3
+      );
+    case 'video/mp4':
+    case 'video/x-m4v':
+      return buffer.length >= 12 && buffer.subarray(4, 8).toString('ascii') === 'ftyp';
+    case 'video/quicktime': {
+      if (buffer.length < 12) return false;
+      const boxSize = buffer.readUInt32BE(0);
+      if (boxSize !== 0 && boxSize !== 1 && boxSize < 8) return false;
+      const boxType = buffer.subarray(4, 8).toString('ascii');
+      return (
+        boxType === 'ftyp' ||
+        boxType === 'moov' ||
+        boxType === 'mdat' ||
+        boxType === 'wide' ||
+        boxType === 'free'
+      );
     }
     default:
       return false;
@@ -337,6 +380,44 @@ export async function saveUploadedBase64Image(
   };
 }
 
+export async function saveUploadedVideoBuffer(
+  uid: string,
+  buffer: Buffer,
+  declaredMime: string
+): Promise<{ url: string; mimeType: string; sizeBytes: number; backend: MediaStorageBackendType }> {
+  assertValidUid(uid);
+  const rawMime = (typeof declaredMime === 'string' ? declaredMime : '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  const ext = ALLOWED_VIDEO_MIME_TO_EXT[rawMime];
+  if (!ext) {
+    throw new Error('Unsupported video format. Allowed: MP4, WebM, MOV.');
+  }
+  const mimeType = rawMime === 'video/x-m4v' ? 'video/mp4' : rawMime;
+
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0 || buffer.length > MAX_VIDEO_BYTES) {
+    throw new Error(
+      `Video size must be between 1 byte and ${Math.floor(MAX_VIDEO_BYTES / (1024 * 1024))} MB.`
+    );
+  }
+
+  if (!hasValidVideoMagicBytes(buffer, mimeType)) {
+    throw new Error('Uploaded file bytes do not match the declared video format.');
+  }
+
+  const fileId = `vid_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${ext}`;
+  const provider = getMediaStorageProvider();
+  await provider.save(uid, fileId, buffer, mimeType);
+
+  return {
+    url: `/api/media/${encodeURIComponent(uid)}/${encodeURIComponent(fileId)}`,
+    mimeType,
+    sizeBytes: buffer.length,
+    backend: provider.backend,
+  };
+}
+
 export async function readMediaFileForUser(
   uid: string,
   filename: string
@@ -402,6 +483,9 @@ export async function readMediaReferenceForAi(
 
   try {
     const stored = await readMediaFileForUser(owned.fileUid, owned.filename);
+    if (!ALLOWED_MIME_TO_EXT[stored.mimeType]) {
+      return null;
+    }
     if (stored.sizeBytes === 0 || stored.sizeBytes > MAX_IMAGE_BYTES) {
       return null;
     }

@@ -49,6 +49,7 @@ import type {
   UniversalProduct,
 } from '../types/domain';
 import type { WorkspaceTab } from './DashboardView';
+import { ProductVideoUploader } from './ProductVideoUploader';
 import { SecureMediaImage } from './SecureMediaImage';
 import { marketplaceLabel, StatusText } from './StatusText';
 
@@ -291,6 +292,7 @@ export function AiProductGeneratorView({
   const [videoUrl, setVideoUrl] = useState('');
   const [uploading, setUploading] = useState(false);
   const [uploadingPromo, setUploadingPromo] = useState(false);
+  const [uploadingVideo, setUploadingVideo] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
@@ -1787,18 +1789,13 @@ export function AiProductGeneratorView({
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Upload Video URL (Optional)
-              </label>
-              <input
-                type="url"
-                value={videoUrl}
-                onChange={(e) => setVideoUrl(e.target.value)}
-                placeholder="https://... (product demo video link)"
-                className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
-              />
-            </div>
+            <ProductVideoUploader
+              value={videoUrl}
+              onChange={setVideoUrl}
+              disabled={saving || analyzing}
+              onUploadingChange={setUploadingVideo}
+              label="Product Video (Optional)"
+            />
           </div>
 
           {/* Image Upload + Alt Text */}
@@ -3078,7 +3075,7 @@ export function AiProductGeneratorView({
                 <div className="flex flex-wrap items-center justify-end gap-2.5">
                   <button
                     type="submit"
-                    disabled={saving || refining !== null}
+                    disabled={saving || refining !== null || uploadingVideo}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer"
                   >
                     <Save className="w-3.5 h-3.5" />
@@ -3094,7 +3091,7 @@ export function AiProductGeneratorView({
                   <button
                     type="button"
                     onClick={() => void handleSaveAndOpenWorkflow()}
-                    disabled={saving || refining !== null}
+                    disabled={saving || refining !== null || uploadingVideo}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer"
                   >
                     <span>{saving ? 'Saving...' : 'Save & Open in Listing Workflow'}</span>

@@ -49,6 +49,7 @@ import type {
   StoreConnection,
   UniversalProduct,
 } from '../types/domain';
+import { ProductVideoUploader } from './ProductVideoUploader';
 import { SecureMediaImage } from './SecureMediaImage';
 import { marketplaceLabel, StatusText } from './StatusText';
 
@@ -102,7 +103,7 @@ function isDedicatedCoreAttr(attrName: string): boolean {
 function getSyncedFieldLabel(attrName: string): string | null {
   const lower = attrName.toLowerCase();
   if (lower === 'name_ur') return 'Synced with Urdu Name';
-  if (/^video(_?url)?$/i.test(attrName)) return 'Synced with Video URL';
+  if (/^video(_?url)?$/i.test(attrName)) return 'Synced with Product Video';
   if (/hazmat|dangerous/i.test(attrName)) return 'Synced with Dangerous Goods';
   return null;
 }
@@ -335,6 +336,7 @@ export function ListingWorkflowView({
   // Async & AI status
   const [loadingCategories, setLoadingCategories] = useState(false);
   const [loadingAttributes, setLoadingAttributes] = useState(false);
+  const [uploadingVideo, setUploadingVideo] = useState(false);
   const [aiPicking, setAiPicking] = useState(false);
   const [aiFilling, setAiFilling] = useState(false);
   const [aiNote, setAiNote] = useState('');
@@ -504,15 +506,41 @@ export function ListingWorkflowView({
         },
       }
     );
-    if (!Array.isArray(res.categories)) return [];
-    return res.categories
-      .map((c) => ({
-        id: String(c?.id ?? '').trim(),
-        name: String(c?.name ?? '').trim(),
+    if (!res || !Array.isArray(res.categories)) {
+      throw new Error('Server returned an unexpected response while loading categories. Please refresh and try again.');
+    }
+    const seen = new Set<string>();
+    const normalized: MarketplaceCategory[] = [];
+    for (const c of res.categories) {
+      const id = String(c?.id ?? '').trim();
+      const name = String(c?.name ?? '').trim();
+      if (!id || !name || seen.has(id)) continue;
+      seen.add(id);
+      normalized.push({
+        id,
+        name,
         path: String(c?.path || c?.name || '').trim(),
         leaf: c?.leaf !== false,
-      }))
-      .filter((c) => c.id && c.name);
+      });
+    }
+    return normalized;
+  };
+
+  const fetchCategoriesWithFallback = async (
+    store: StoreConnection,
+    uid: string,
+    rawQuery: string,
+    runId: number
+  ): Promise<{ categories: MarketplaceCategory[]; matchedQuery: string } | null> => {
+    const queries = buildCategoryFallbackQueries(rawQuery);
+    for (const q of queries) {
+      const found = await fetchStoreCategories(store, uid, q);
+      if (runId !== runIdRef.current) return null;
+      if (found.length > 0) {
+        return { categories: found, matchedQuery: q };
+      }
+    }
+    return { categories: [], matchedQuery: '' };
   };
 
   const fetchCategoryAttributes = async (
@@ -548,31 +576,76 @@ export function ListingWorkflowView({
     const targetAttrsForAi = fetchedAttrs
       .filter((a) => !isDedicatedCoreAttr(a.name))
       .sort((a, b) => Number(Boolean(b.required)) - Number(Boolean(a.required)))
-      .slice(0, 80);
+      .slice(0, 100);
 
     try {
-      const sanitizedProdAttrs = sanitizeScalarRecord(product.attributes || {}, 60, 1000);
-      const sanitizedExisting = sanitizeScalarRecord(stripInternalAttributes(snapshotMapped), 100, 1000);
+      const sanitizedProdAttrs = sanitizeScalarRecord(product.attributes || {}, 80, 1000);
+      const sanitizedExisting = sanitizeScalarRecord(stripInternalAttributes(snapshotMapped), 120, 1000);
+      const snapWeight = Number(snapshot.packageWeight);
+      const snapLength = Number(snapshot.packageLength);
+      const snapWidth = Number(snapshot.packageWidth);
+      const snapHeight = Number(snapshot.packageHeight);
+
+      const highlightsList = snapshot.highlightsText.trim()
+        ? snapshot.highlightsText
+            .split('\n')
+            .map((h) => h.replace(/^[•\-*]\s*/, '').trim())
+            .filter(Boolean)
+            .slice(0, 20)
+            .map((h) => h.slice(0, 400))
+        : (product.aiMetadata?.highlights || [])
+            .map((h) => String(h).trim().slice(0, 400))
+            .filter(Boolean)
+            .slice(0, 20);
+      const keyFeaturesList = (product.aiMetadata?.keyFeatures || [])
+        .map((f) => String(f).trim().slice(0, 400))
+        .filter(Boolean)
+        .slice(0, 20);
+      const visibleCharsList = (product.aiMetadata?.visibleCharacteristics || [])
+        .map((c) => String(c).trim().slice(0, 300))
+        .filter(Boolean)
+        .slice(0, 20);
+      const keywordsList = (product.aiMetadata?.searchKeywords || [])
+        .map((k) => String(k).trim().slice(0, 120))
+        .filter(Boolean)
+        .slice(0, 30);
+      const rawSupplier = (product.aiMetadata?.rawSupplierInfo || '').trim().slice(0, 4000);
+      const aiMetadataPayload =
+        highlightsList.length > 0 ||
+        keyFeaturesList.length > 0 ||
+        visibleCharsList.length > 0 ||
+        keywordsList.length > 0 ||
+        rawSupplier
+          ? {
+              ...(highlightsList.length > 0 ? { highlights: highlightsList } : {}),
+              ...(keyFeaturesList.length > 0 ? { keyFeatures: keyFeaturesList } : {}),
+              ...(visibleCharsList.length > 0 ? { visibleCharacteristics: visibleCharsList } : {}),
+              ...(keywordsList.length > 0 ? { searchKeywords: keywordsList } : {}),
+              ...(rawSupplier ? { rawSupplierInfo: rawSupplier } : {}),
+            }
+          : undefined;
+
       const payload = {
         storeId: store.id,
         categoryName: categoryName.trim().slice(0, 300),
-        imageRefs: (product.images || []).slice(0, 2),
+        imageRefs: (product.images || []).slice(0, 4),
         product: {
           name: (snapshot.listingTitle || product.name || '').trim().slice(0, 300),
           description: (snapshot.description || product.description || '').slice(0, 10000),
-          brand: (snapshot.brand || product.brand || '').trim().slice(0, 120),
-          sku: (snapshot.sellerSku || product.sku || '').trim().slice(0, 80),
+          brand: snapshot.brand.trim().slice(0, 120),
+          sku: snapshot.sellerSku.trim().slice(0, 80),
           price: Math.max(0, Number(snapshot.listingPrice) || product.price || 0),
           currency: (product.currency || 'PKR').slice(0, 10),
           stockQuantity: Math.max(0, Math.floor(Number(snapshot.listingStock) || product.stockQuantity || 0)),
-          weight: Math.max(0, Number(snapshot.packageWeight) || product.weight || 0),
+          weight: Number.isFinite(snapWeight) && snapWeight > 0 ? snapWeight : 0,
           dimensions: {
-            length: Math.max(0, Number(snapshot.packageLength) || product.dimensions?.length || 0),
-            width: Math.max(0, Number(snapshot.packageWidth) || product.dimensions?.width || 0),
-            height: Math.max(0, Number(snapshot.packageHeight) || product.dimensions?.height || 0),
+            length: Number.isFinite(snapLength) && snapLength > 0 ? snapLength : 0,
+            width: Number.isFinite(snapWidth) && snapWidth > 0 ? snapWidth : 0,
+            height: Number.isFinite(snapHeight) && snapHeight > 0 ? snapHeight : 0,
             unit: 'cm' as const,
           },
           attributes: sanitizedProdAttrs,
+          ...(aiMetadataPayload ? { aiMetadata: aiMetadataPayload } : {}),
         },
         attributes: targetAttrsForAi.map((a) => ({
           name: a.name,
@@ -602,32 +675,43 @@ export function ListingWorkflowView({
         !snapshot.highlightsText.trim() && Array.isArray(lf.highlights) && lf.highlights.length > 0
           ? lf.highlights.map((h) => String(h).trim()).filter(Boolean).join('\n')
           : snapshot.highlightsText;
+      const hadWeight = Number.isFinite(snapWeight) && snapWeight > 0;
+      const hadLength = Number.isFinite(snapLength) && snapLength > 0;
+      const hadWidth = Number.isFinite(snapWidth) && snapWidth > 0;
+      const hadHeight = Number.isFinite(snapHeight) && snapHeight > 0;
+
       const nextWeight =
-        !(Number(snapshot.packageWeight) > 0) && lf.packageWeight && lf.packageWeight > 0
+        !hadWeight && lf.packageWeight && lf.packageWeight > 0
           ? formatNumInput(lf.packageWeight)
           : snapshot.packageWeight;
       const nextLength =
-        !(Number(snapshot.packageLength) > 0) && lf.packageLength && lf.packageLength > 0
+        !hadLength && lf.packageLength && lf.packageLength > 0
           ? formatNumInput(lf.packageLength)
           : snapshot.packageLength;
       const nextWidth =
-        !(Number(snapshot.packageWidth) > 0) && lf.packageWidth && lf.packageWidth > 0
+        !hadWidth && lf.packageWidth && lf.packageWidth > 0
           ? formatNumInput(lf.packageWidth)
           : snapshot.packageWidth;
       const nextHeight =
-        !(Number(snapshot.packageHeight) > 0) && lf.packageHeight && lf.packageHeight > 0
+        !hadHeight && lf.packageHeight && lf.packageHeight > 0
           ? formatNumInput(lf.packageHeight)
           : snapshot.packageHeight;
-      const nextVolume =
-        !snapshot.productVolume.trim() && lf.productVolume?.trim()
-          ? lf.productVolume.trim()
-          : snapshot.productVolume;
+      const autoComputedVolume = computePackageVolumeLabel(
+        Number(nextLength),
+        Number(nextWidth),
+        Number(nextHeight)
+      );
+      const nextVolume = !snapshot.productVolume.trim()
+        ? lf.productVolume?.trim() || autoComputedVolume || ''
+        : snapshot.productVolume;
       const nextSku =
         !snapshot.sellerSku.trim() && lf.sellerSku?.trim() ? lf.sellerSku.trim() : snapshot.sellerSku;
+      const prevDanger = normalizeDangerousGoods(snapshot.dangerousGoods || 'None');
       const nextDangerous =
-        lf.dangerousGoods?.trim() && normalizeDangerousGoods(snapshot.dangerousGoods) === 'None'
+        lf.dangerousGoods?.trim() && prevDanger === 'None'
           ? normalizeDangerousGoods(lf.dangerousGoods)
-          : normalizeDangerousGoods(snapshot.dangerousGoods || 'None');
+          : prevDanger;
+      const dangerUpgraded = nextDangerous !== prevDanger;
 
       if (nextUrdu !== snapshot.urduName) setUrduName(nextUrdu);
       if (nextBrand !== snapshot.brand) setBrand(nextBrand);
@@ -641,17 +725,34 @@ export function ListingWorkflowView({
       if (nextSku !== snapshot.sellerSku) setSellerSku(nextSku);
       if (nextDangerous !== snapshot.dangerousGoods) setDangerousGoods(nextDangerous);
 
-      setMappedAttributes((prev) => {
-        const merged = { ...prev, ...aiMapped };
+      const attrByName = new Map(fetchedAttrs.map((a) => [a.name, a]));
+      const mergeAiMapped = (
+        prev: Record<string, string | number | boolean>
+      ): Record<string, string | number | boolean> => {
+        const merged = { ...prev };
+        for (const [k, aiVal] of Object.entries(aiMapped)) {
+          const cur = prev[k];
+          const curEmpty = cur === undefined || cur === null || String(cur).trim() === '';
+          const spec = attrByName.get(k);
+          const curInvalidSelect =
+            !curEmpty &&
+            spec?.inputType === 'select' &&
+            Array.isArray(spec.options) &&
+            spec.options.length > 0 &&
+            !spec.options.includes(String(cur));
+          if (curEmpty || curInvalidSelect) {
+            merged[k] = aiVal;
+          }
+        }
         if (nextBrand.trim()) merged.brand = nextBrand.trim();
         for (const attr of fetchedAttrs) {
           const existing = merged[attr.name];
           const isEmpty = existing === undefined || existing === null || String(existing).trim() === '';
           if (attr.name.toLowerCase() === 'name_ur' && isEmpty && nextUrdu.trim()) {
             merged[attr.name] = nextUrdu.trim();
-          } else if (isVideoAttr(attr.name) && isEmpty && snapshot.videoUrl.trim()) {
+          } else if (isVideoAttr(attr.name) && isEmpty && isSafeHttpUrl(snapshot.videoUrl)) {
             merged[attr.name] = snapshot.videoUrl.trim();
-          } else if (isHazmatAttr(attr.name) && isEmpty) {
+          } else if (isHazmatAttr(attr.name) && (isEmpty || dangerUpgraded)) {
             if (attr.inputType === 'select' && Array.isArray(attr.options) && attr.options.length > 0) {
               const matched = matchHazmatOption(nextDangerous, attr.options);
               if (matched) merged[attr.name] = matched;
@@ -661,7 +762,9 @@ export function ListingWorkflowView({
           }
         }
         return merged;
-      });
+      };
+
+      setMappedAttributes(mergeAiMapped);
 
       const validSources = Array.isArray(res.webSources)
         ? res.webSources.filter((s) => s && typeof s.url === 'string' && isSafeHttpUrl(s.url))
@@ -670,24 +773,51 @@ export function ListingWorkflowView({
         setWebSources(validSources.slice(0, 12));
       }
 
-      const filledVisibleCount = targetAttrsForAi.filter((a) =>
-        Object.prototype.hasOwnProperty.call(aiMapped, a.name)
+      const finalMapped = mergeAiMapped(snapshotMapped);
+      const isPopulated = (val: unknown): boolean =>
+        val !== undefined && val !== null && String(val).trim() !== '';
+      const totalFilledAttrs = targetAttrsForAi.filter((a) => isPopulated(finalMapped[a.name])).length;
+      const missingRequiredLabels = targetAttrsForAi
+        .filter((a) => a.required && !isPopulated(finalMapped[a.name]))
+        .map((a) => a.label);
+      const shippingReadyCount = [nextWeight, nextLength, nextWidth, nextHeight].filter(
+        (v) => Number(v) > 0
       ).length;
+      const shippingAddedCount = [
+        !hadWeight && Number(nextWeight) > 0,
+        !hadLength && Number(nextLength) > 0,
+        !hadWidth && Number(nextWidth) > 0,
+        !hadHeight && Number(nextHeight) > 0,
+      ].filter(Boolean).length;
+
       const modelTag = res.modelUsed ? ` (${res.modelUsed})` : '';
       const srcTag = validSources.length > 0 ? ` using ${validSources.length} web source(s)` : '';
+      const shippingTag =
+        shippingAddedCount > 0
+          ? `Package weight/dimensions filled (${shippingReadyCount}/4 ready — verify on a scale before dispatch)`
+          : shippingReadyCount === 4
+            ? 'Package weight/dimensions 4/4 ready'
+            : `Package weight/dimensions ${shippingReadyCount}/4 ready`;
+      const missingReqTag =
+        missingRequiredLabels.length > 0
+          ? ` Still needed: ${missingRequiredLabels.slice(0, 4).join(', ')}${missingRequiredLabels.length > 4 ? ` (+${missingRequiredLabels.length - 4} more)` : ''}.`
+          : '';
+
       const summaryMsg =
         targetAttrsForAi.length === 0
-          ? `AI checked and filled missing listing details for "${categoryName}"${srcTag}${modelTag}.`
-          : filledVisibleCount > 0
-            ? `AI filled ${filledVisibleCount} of ${targetAttrsForAi.length} attribute(s) for "${categoryName}"${srcTag}${modelTag}.`
-            : `AI updated listing details for "${categoryName}"${modelTag}, but could not confirm values for the ${targetAttrsForAi.length} category attribute(s). Review or retry.`;
+          ? `AI filled missing details for "${categoryName}": ${shippingTag}${srcTag}${modelTag}.`
+          : `AI filled ${totalFilledAttrs}/${targetAttrsForAi.length} attribute(s) for "${categoryName}" · ${shippingTag}${srcTag}${modelTag}.${missingReqTag}`;
+      const isAllGood =
+        shippingReadyCount === 4 &&
+        missingRequiredLabels.length === 0 &&
+        (targetAttrsForAi.length === 0 || totalFilledAttrs > 0);
       setAttributeStatus({
-        tone: targetAttrsForAi.length === 0 || filledVisibleCount > 0 ? 'success' : 'info',
+        tone: isAllGood ? 'success' : 'info',
         message: summaryMsg,
       });
       setAiNote((prev) => {
         const prefix = prev ? `${prev} · ` : '';
-        return `${prefix}AI filled ${filledVisibleCount}/${targetAttrsForAi.length} attribute(s) for "${categoryName}"${srcTag}${modelTag}.`;
+        return `${prefix}${totalFilledAttrs}/${targetAttrsForAi.length} attributes, ${shippingReadyCount}/4 shipping dims ready${modelTag}.`;
       });
     } catch (err) {
       if (runId !== runIdRef.current) return;
@@ -768,16 +898,10 @@ export function ListingWorkflowView({
       } else {
         setLoadingCategories(true);
         setCategoryQuery(titleToSearch);
-        const queries = buildCategoryFallbackQueries(titleToSearch);
-        for (const q of queries) {
-          const found = await fetchStoreCategories(store, user.uid, q);
-          if (runId !== runIdRef.current) return;
-          if (found.length > 0) {
-            cats = found;
-            matchedQuery = q;
-            break;
-          }
-        }
+        const searchResult = await fetchCategoriesWithFallback(store, user.uid, titleToSearch, runId);
+        if (!searchResult || runId !== runIdRef.current) return;
+        cats = searchResult.categories;
+        matchedQuery = searchResult.matchedQuery;
         lastSearchedQueryRef.current = titleToSearch;
         setCategories(cats);
         setLoadingCategories(false);
@@ -955,6 +1079,12 @@ export function ListingWorkflowView({
         .then((cats) => {
           if (runId !== runIdRef.current) return;
           setCategories(cats);
+          if (cats.length === 0) {
+            setCategoryStatus({
+              tone: 'error',
+              message: `No categories were returned by ${store.displayName}. Verify your store connection and credentials, then click Reload.`,
+            });
+          }
         })
         .catch((err) => {
           if (runId !== runIdRef.current) return;
@@ -1036,10 +1166,16 @@ export function ListingWorkflowView({
       setCategoryQuery(searchSeed);
       lastSearchedQueryRef.current = searchSeed;
       setLoadingCategories(true);
-      fetchStoreCategories(store, user.uid, searchSeed)
-        .then((cats) => {
-          if (runId !== runIdRef.current) return;
-          setCategories(ensureCategoryInList(cats, catId, catName));
+      fetchCategoriesWithFallback(store, user.uid, searchSeed, runId)
+        .then((res) => {
+          if (!res || runId !== runIdRef.current) return;
+          setCategories(ensureCategoryInList(res.categories, catId, catName));
+          if (res.categories.length === 0) {
+            setCategoryStatus({
+              tone: 'info',
+              message: `Only the saved category is shown because ${store.displayName} returned no additional categories. Click Reload to retry.`,
+            });
+          }
         })
         .catch((err) => {
           if (runId !== runIdRef.current) return;
@@ -1083,10 +1219,16 @@ export function ListingWorkflowView({
       setCategoryQuery(searchSeed);
       lastSearchedQueryRef.current = searchSeed;
       setLoadingCategories(true);
-      fetchStoreCategories(store, user.uid, searchSeed)
-        .then((cats) => {
-          if (runId !== runIdRef.current) return;
-          setCategories(cats);
+      fetchCategoriesWithFallback(store, user.uid, searchSeed, runId)
+        .then((res) => {
+          if (!res || runId !== runIdRef.current) return;
+          setCategories(res.categories);
+          if (res.categories.length === 0) {
+            setCategoryStatus({
+              tone: 'error',
+              message: `No categories were returned by ${store.displayName}. Verify your store connection and credentials, then click Reload.`,
+            });
+          }
         })
         .catch((err) => {
           if (runId !== runIdRef.current) return;
@@ -1158,7 +1300,7 @@ export function ListingWorkflowView({
         } else if (lower === 'name_ur' && isEmpty && urduName.trim()) {
           next[attr.name] = urduName.trim();
           changed = true;
-        } else if (isVideoAttr(attr.name) && isEmpty && videoUrl.trim()) {
+        } else if (isVideoAttr(attr.name) && isEmpty && isSafeHttpUrl(videoUrl)) {
           next[attr.name] = videoUrl.trim();
           changed = true;
         } else if (isHazmatAttr(attr.name) && isEmpty) {
@@ -1210,9 +1352,10 @@ export function ListingWorkflowView({
     setVideoUrl(value);
     const matching = attributes.filter((a) => isVideoAttr(a.name));
     if (matching.length > 0) {
+      const publicUrl = isSafeHttpUrl(value) ? value.trim() : '';
       setMappedAttributes((prev) => {
         const next = { ...prev };
-        for (const attr of matching) next[attr.name] = value.trim();
+        for (const attr of matching) next[attr.name] = publicUrl;
         return next;
       });
     }
@@ -1298,6 +1441,9 @@ export function ListingWorkflowView({
   const handleSearchCategories = async (queryOverride?: string) => {
     if (!user || !selectedStore) return;
     const q = (queryOverride !== undefined ? queryOverride : categoryQuery).trim();
+    if (queryOverride !== undefined && queryOverride !== categoryQuery) {
+      setCategoryQuery(queryOverride);
+    }
     const runId = beginWorkflowRun();
     setLoadingCategories(true);
     setFeedback(null);
@@ -1316,9 +1462,12 @@ export function ListingWorkflowView({
           setMappedCategoryName('');
           setAttributes([]);
         }
-        const message = `No categories matched "${q}". Try a shorter keyword or leave the search blank.`;
-        setCategoryStatus({ tone: 'info', message });
-        setFeedback({ tone: 'info', message });
+        const message = q
+          ? `No categories matched "${q}". Try a shorter keyword or click Reload to load all categories.`
+          : `No categories were returned by ${selectedStore.displayName}. Verify your store connection and credentials, then click Reload.`;
+        const tone = q ? 'info' : 'error';
+        setCategoryStatus({ tone, message });
+        setFeedback({ tone, message });
         return;
       }
 
@@ -1368,11 +1517,24 @@ export function ListingWorkflowView({
     }
   };
 
-  const handleAiFillCurrentCategory = async () => {
-    if (!user || !selectedStore || !selectedProduct || !mappedCategoryId) return;
+  const handleAiFillCurrentCategory = async (allowWithoutCategory = false) => {
+    if (!user || !selectedStore || !selectedProduct) return;
+    if (!mappedCategoryId && !allowWithoutCategory) return;
     const runId = beginWorkflowRun();
     setFeedback(null);
     setAttributeStatus(null);
+    if (!mappedCategoryId) {
+      await runAiFillAttributes(
+        selectedStore,
+        selectedProduct,
+        'General Product',
+        [],
+        getCurrentSnapshot(),
+        mappedAttributesRef.current,
+        runId
+      );
+      return;
+    }
     const catName =
       mappedCategoryName ||
       categories.find((c) => String(c.id) === String(mappedCategoryId))?.name ||
@@ -1504,6 +1666,7 @@ export function ListingWorkflowView({
       for (const [k, v] of Object.entries(cleaned)) {
         if (!XML_TAG_NAME_RE.test(k)) continue;
         if (allowedAttrNames.size > 0 && k !== 'brand' && !allowedAttrNames.has(k)) continue;
+        if (isVideoAttr(k) && typeof v === 'string' && v.trim().startsWith('/api/media/')) continue;
         filtered[k] = v;
       }
       return sanitizeScalarRecord(filtered, 100, 1000);
@@ -1567,12 +1730,12 @@ export function ListingWorkflowView({
     }
   }
 
-  const isBusyLoading = loadingCategories || loadingAttributes || aiPicking || aiFilling;
+  const isBusyLoading = loadingCategories || loadingAttributes || aiPicking || aiFilling || uploadingVideo;
   const isPublishDisabled =
     submitting || savingDraft || isBusyLoading || validationErrors.length > 0 || !userConfirmed;
 
   const handleSaveDraft = async () => {
-    if (!user || !selectedProduct || !selectedStore || savingDraft || submitting) return;
+    if (!user || !selectedProduct || !selectedStore || savingDraft || submitting || uploadingVideo) return;
     setSavingDraft(true);
     setFeedback(null);
     try {
@@ -2189,6 +2352,16 @@ export function ListingWorkflowView({
                     )}
                     <span>Search</span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSearchCategories('')}
+                    disabled={loadingCategories || aiPicking}
+                    title="Reload all categories"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer shrink-0"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingCategories ? 'animate-spin' : ''}`} />
+                    <span className="hidden sm:inline">Reload</span>
+                  </button>
                   {selectedProduct && (
                     <button
                       type="button"
@@ -2221,7 +2394,13 @@ export function ListingWorkflowView({
                   onChange={(e) => void handleManualCategoryChange(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                 >
-                  <option value="">Select a category...</option>
+                  <option value="">
+                    {loadingCategories
+                      ? 'Loading categories...'
+                      : categories.length === 0
+                        ? 'No categories loaded — search or click Reload'
+                        : 'Select a category...'}
+                  </option>
                   {categories.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.path}
@@ -2254,9 +2433,44 @@ export function ListingWorkflowView({
               {/* 4. Listing Details, Pricing & Shipping */}
               {selectedProduct && (
                 <div className="space-y-4 pt-2 border-t border-slate-100">
-                  <div className="text-xs font-medium text-slate-700">
-                    4. Listing Details, Pricing & Shipping
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-medium text-slate-700">
+                      4. Listing Details, Pricing & Shipping
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleAiFillCurrentCategory(true)}
+                      disabled={aiFilling || aiPicking || loadingAttributes}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-md hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
+                    >
+                      {aiFilling ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3 h-3" />
+                      )}
+                      <span>{aiFilling ? 'Filling...' : 'AI Fill Missing'}</span>
+                    </button>
                   </div>
+                  {!mappedCategoryId && attributeStatus && (
+                    <div
+                      className={`p-2.5 rounded-lg border text-xs break-words flex items-start gap-2 ${
+                        attributeStatus.tone === 'error'
+                          ? 'bg-red-50 border-red-200 text-red-800'
+                          : attributeStatus.tone === 'success'
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : 'bg-blue-50 border-blue-200 text-blue-800'
+                      }`}
+                    >
+                      {attributeStatus.tone === 'error' ? (
+                        <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                      ) : attributeStatus.tone === 'success' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                      )}
+                      <span>{attributeStatus.message}</span>
+                    </div>
+                  )}
 
                   {/* Product Images & Buyer Promotion Image */}
                   <div className="space-y-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg">
@@ -2468,7 +2682,7 @@ export function ListingWorkflowView({
                       <input
                         type="number"
                         min="0"
-                        step="0.01"
+                        step="0.001"
                         value={packageWeight}
                         onChange={(e) => setPackageWeight(e.target.value)}
                         placeholder="e.g. 0.5"
@@ -2519,8 +2733,8 @@ export function ListingWorkflowView({
                     </div>
                   </div>
 
-                  {/* Product Volume & Video URL */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* Product Volume & Product Video */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
                     <div>
                       <div className="flex items-center justify-between mb-1">
                         <label className="text-xs font-medium text-slate-700">
@@ -2544,18 +2758,18 @@ export function ListingWorkflowView({
                         className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
                       />
                     </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Upload Video URL (Optional)
-                      </label>
-                      <input
-                        type="url"
-                        value={videoUrl}
-                        onChange={(e) => handleVideoUrlChange(e.target.value)}
-                        placeholder="https://..."
-                        className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
-                      />
-                    </div>
+                    <ProductVideoUploader
+                      value={videoUrl}
+                      onChange={handleVideoUrlChange}
+                      disabled={submitting || savingDraft}
+                      onUploadingChange={setUploadingVideo}
+                      label="Product Video (Optional)"
+                      marketplaceNote={
+                        selectedStore?.mode === 'live'
+                          ? 'Saved with your product. Live Daraz publishing proceeds without uploading this local file automatically; you can also attach it in Seller Center.'
+                          : undefined
+                      }
+                    />
                   </div>
 
                   {/* Dangerous Goods */}
@@ -2650,12 +2864,12 @@ export function ListingWorkflowView({
                       ) : (
                         <Sparkles className="w-3 h-3" />
                       )}
-                      <span>{aiFilling ? 'Filling...' : 'AI Fill Attributes'}</span>
+                      <span>{aiFilling ? 'Filling...' : 'AI Fill Attributes & Details'}</span>
                     </button>
                   )}
                 </div>
 
-                {attributeStatus && (
+                {mappedCategoryId && attributeStatus && (
                   <div
                     className={`p-2.5 rounded-lg border text-xs break-words flex items-start gap-2 ${
                       attributeStatus.tone === 'error'
@@ -2904,6 +3118,11 @@ export function ListingWorkflowView({
                       {formatDangerousGoodsDisplay(dangerousGoods)}
                     </span>
                   </span>
+                  {videoUrl.trim() && (
+                    <span>
+                      Video: <span className="font-medium text-slate-900">Attached</span>
+                    </span>
+                  )}
                 </div>
 
                 <div className="pt-2 border-t border-slate-200 text-slate-600 line-clamp-3 break-words">
