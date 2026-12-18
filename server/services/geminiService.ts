@@ -101,8 +101,11 @@ export function safeParseGeminiJson<T>(rawText: string | undefined): T {
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
+  if (!unfenced) {
+    throw new Error('AI model returned an empty response (invalid JSON). Please retry.');
+  }
   try {
-    const parsed = JSON.parse(unfenced || '{}') as unknown;
+    const parsed = JSON.parse(unfenced) as unknown;
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       throw new Error('Expected a JSON object.');
     }
@@ -330,12 +333,34 @@ async function runSingleInteraction(
     `Gemini ${model} request`
   );
 
-  const text =
-    interaction && typeof interaction === 'object' && 'output_text' in interaction
-      ? String((interaction as { output_text?: string }).output_text ?? '')
-      : '';
+  const text = extractInteractionText(interaction);
   const webSources = extractInteractionWebSources(interaction);
   return { text, webSources };
+}
+
+export function extractInteractionText(interaction: unknown): string {
+  if (!interaction || typeof interaction !== 'object') return '';
+  const direct =
+    'output_text' in interaction ? (interaction as { output_text?: unknown }).output_text : undefined;
+  if (typeof direct === 'string' && direct.trim()) {
+    return direct;
+  }
+  const steps = 'steps' in interaction ? (interaction as { steps?: unknown }).steps : undefined;
+  if (!Array.isArray(steps)) return '';
+  const chunks: string[] = [];
+  for (const step of steps) {
+    if (!step || typeof step !== 'object') continue;
+    const s = step as { type?: unknown; content?: unknown };
+    if (s.type !== 'model_output' || !Array.isArray(s.content)) continue;
+    for (const block of s.content) {
+      if (!block || typeof block !== 'object') continue;
+      const b = block as { type?: unknown; text?: unknown };
+      if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+        chunks.push(b.text);
+      }
+    }
+  }
+  return chunks.join('\n').trim();
 }
 
 export async function executeWithGeminiFallback<T>(
@@ -384,37 +409,40 @@ async function runJsonInteractionWithFallback(
 ): Promise<{ text: string; modelUsed: string; webSources: AiWebSource[] }> {
   const { result, modelUsed } = await executeWithGeminiFallback(async (model) => {
     const wantsSearch = Boolean(opts.useGoogleSearch);
-    try {
-      return await runSingleInteraction(ai, model, opts, {
-        includeSearch: wantsSearch,
-        includeSchema: true,
-      });
-    } catch (err) {
-      const kind = classifyGeminiError(err);
-      if (kind !== 'bad_request' || !wantsSearch) {
-        throw err;
-      }
-      // Some model/endpoint combinations reject google_search + JSON schema together;
-      // retry with google_search and prompt-enforced JSON first, then schema-only.
+    const modes = wantsSearch
+      ? [
+          { includeSearch: true, includeSchema: true },
+          { includeSearch: true, includeSchema: false },
+          { includeSearch: false, includeSchema: true },
+          { includeSearch: false, includeSchema: false },
+        ]
+      : [
+          { includeSearch: false, includeSchema: true },
+          { includeSearch: false, includeSchema: false },
+        ];
+
+    let lastErr: unknown;
+    for (let i = 0; i < modes.length; i++) {
       try {
-        const searchOnly = await runSingleInteraction(ai, model, opts, {
-          includeSearch: true,
-          includeSchema: false,
-        });
-        parseLooseGeminiJson(searchOnly.text);
-        return searchOnly;
-      } catch (err2) {
-        const kind2 = classifyGeminiError(err2);
-        const msg2 = err2 instanceof Error ? err2.message : '';
-        if (kind2 !== 'bad_request' && !msg2.includes('invalid JSON')) {
-          throw err2;
+        const out = await runSingleInteraction(ai, model, opts, modes[i]);
+        // Ensure the response contains a parseable non-empty JSON object before accepting it.
+        parseLooseGeminiJson(out.text);
+        return out;
+      } catch (err) {
+        lastErr = err;
+        const kind = classifyGeminiError(err);
+        const msg = err instanceof Error ? err.message : '';
+        const isParseOrEmpty = msg.includes('invalid JSON') || msg.includes('empty response');
+        // Immediately bubble up quota/rate-limit and transient failures so the fallback model runs.
+        if (kind !== 'bad_request' && !isParseOrEmpty) {
+          throw err;
         }
-        return await runSingleInteraction(ai, model, opts, {
-          includeSearch: false,
-          includeSchema: true,
-        });
+        if (i === modes.length - 1) {
+          throw err;
+        }
       }
     }
+    throw lastErr instanceof Error ? lastErr : new Error('AI request failed.');
   });
 
   return { ...result, modelUsed };
@@ -776,6 +804,58 @@ export async function analyzeProductImagesWithGemini(params: {
   };
 }
 
+function normalizeCategoryToken(value: string): string {
+  return value.replace(/^["'`\s]+|["'`\s]+$/g, '').trim();
+}
+
+export function resolveSelectedCategoryCandidate(
+  candidates: MarketplaceCategory[],
+  rawCategoryId: unknown
+): MarketplaceCategory | null {
+  if (candidates.length === 0) return null;
+  const raw =
+    typeof rawCategoryId === 'string' || typeof rawCategoryId === 'number'
+      ? normalizeCategoryToken(String(rawCategoryId))
+      : '';
+  if (!raw) return null;
+
+  const pipeIdx = raw.indexOf('|');
+  const rawIdPart = pipeIdx >= 0 ? normalizeCategoryToken(raw.slice(0, pipeIdx)) : raw;
+  const chosenId = rawIdPart.replace(/^id\s*[:#-]\s*/i, '').trim();
+  const chosenLabel = pipeIdx >= 0 ? normalizeCategoryToken(raw.slice(pipeIdx + 1)) : raw;
+  const idLower = chosenId.toLowerCase();
+  const labelLower = chosenLabel.toLowerCase();
+
+  if (chosenId) {
+    const byId = candidates.find((c) => String(c.id).trim() === chosenId);
+    if (byId) return byId;
+    const byIdCi = candidates.find((c) => String(c.id).trim().toLowerCase() === idLower);
+    if (byIdCi) return byIdCi;
+  }
+
+  const labelNeedles = Array.from(new Set([labelLower, idLower].filter(Boolean)));
+  for (const needle of labelNeedles) {
+    const exactNameOrPath = candidates.find(
+      (c) =>
+        c.name.trim().toLowerCase() === needle ||
+        (c.path || '').trim().toLowerCase() === needle
+    );
+    if (exactNameOrPath) return exactNameOrPath;
+  }
+
+  if (labelLower.length >= 4) {
+    const suffixMatches = candidates
+      .filter((c) => {
+        const p = (c.path || c.name).trim().toLowerCase();
+        return p.endsWith(`> ${labelLower}`) || p.endsWith(labelLower);
+      })
+      .sort((a, b) => Number(b.leaf !== false) - Number(a.leaf !== false));
+    if (suffixMatches.length > 0) return suffixMatches[0];
+  }
+
+  return null;
+}
+
 export async function selectBestMarketplaceCategoryWithGemini(params: {
   uid: string;
   productTitle: string;
@@ -788,24 +868,41 @@ export async function selectBestMarketplaceCategoryWithGemini(params: {
   if (params.candidates.length === 0) {
     throw new Error('No marketplace categories were provided to choose from.');
   }
-  if (params.candidates.length === 1) {
+
+  const normalizedCandidates = params.candidates
+    .map((c) => ({
+      ...c,
+      id: String(c.id ?? '').trim(),
+      name: (c.name || '').trim(),
+      path: (c.path || c.name || '').trim(),
+      leaf: c.leaf !== false,
+    }))
+    .filter((c) => c.id && c.name);
+
+  if (normalizedCandidates.length === 0) {
+    throw new Error('No valid marketplace categories were provided to choose from.');
+  }
+
+  const leafCandidates = normalizedCandidates.filter((c) => c.leaf);
+  const selectable = (leafCandidates.length > 0 ? leafCandidates : normalizedCandidates).slice(0, 150);
+
+  if (selectable.length === 1) {
     return {
-      categoryId: params.candidates[0].id,
-      categoryName: params.candidates[0].name,
+      categoryId: selectable[0].id,
+      categoryName: selectable[0].name,
       reason: 'Only one matching category was returned by the marketplace.',
     };
   }
 
   const ai = getGeminiClient();
   const imageParts = await loadImageInputParts(params.imageRefs || [], params.uid, 1);
-  const candidateLines = params.candidates
-    .slice(0, 100)
+  const candidateLines = selectable
     .map((c) => `${c.id} | ${c.path || c.name}`)
     .join('\n');
 
   const promptText = [
     `Select the SINGLE most accurate, specific ${params.marketplaceLabel} leaf category for this product from the exact list below.`,
-    'You MUST return a categoryId that appears verbatim in the list below. Never invent a new ID.',
+    'You MUST return ONLY the exact numeric/string category ID (before the "|" symbol) in categoryId. Never invent a new ID.',
     '',
     `Product Title: ${params.productTitle}`,
     params.brand ? `Brand: ${params.brand}` : '',
@@ -820,7 +917,7 @@ export async function selectBestMarketplaceCategoryWithGemini(params: {
   const schema = {
     type: 'object',
     properties: {
-      categoryId: { type: 'string', description: 'Exact category ID from the provided list.' },
+      categoryId: { type: 'string', description: 'Exact category ID from the provided list (without the path).' },
       reason: { type: 'string', description: 'One concise sentence explaining why this category fits best.' },
     },
     required: ['categoryId', 'reason'],
@@ -837,17 +934,14 @@ export async function selectBestMarketplaceCategoryWithGemini(params: {
     thinkingLevel: 'low',
   });
 
-  const parsed = parseLooseGeminiJson<{ categoryId?: string; reason?: string }>(text);
-  const chosenId = typeof parsed.categoryId === 'string' ? parsed.categoryId.trim() : '';
+  const parsed = parseLooseGeminiJson<{ categoryId?: string | number; reason?: string }>(text);
   const exact =
-    params.candidates.find((c) => c.id === chosenId) ||
-    params.candidates.find(
-      (c) =>
-        chosenId &&
-        (c.name.toLowerCase() === chosenId.toLowerCase() ||
-          c.path.toLowerCase() === chosenId.toLowerCase())
-    ) ||
-    params.candidates[0];
+    resolveSelectedCategoryCandidate(selectable, parsed.categoryId) ||
+    resolveSelectedCategoryCandidate(normalizedCandidates, parsed.categoryId);
+
+  if (!exact) {
+    throw new Error('AI returned a category that is not in the marketplace dropdown. Please select one manually or retry.');
+  }
 
   return {
     categoryId: exact.id,
@@ -878,30 +972,149 @@ function selectPromptOptions(options: string[], hintText: string, maxOpts = 80):
   return [...matched.slice(0, maxOpts), ...rest.slice(0, Math.max(0, maxOpts - matched.length))];
 }
 
-function matchAllowedOption(rawValue: string, options: string[], isRequired: boolean): string {
-  const clean = rawValue.trim();
-  if (!clean) {
-    if (!isRequired) return '';
-    const safeDefault = options.find((o) =>
-      /^(no brand|no warranty|other|none|not specified|multicolor)$/i.test(o.trim())
-    );
-    return safeDefault || '';
-  }
+const CORE_LISTING_ATTR_KEYS_LOWER = new Set([
+  'name',
+  'description',
+  'short_description',
+  'brand',
+  'sellersku',
+  'price',
+  'quantity',
+  'special_price',
+  'package_weight',
+  'package_length',
+  'package_width',
+  'package_height',
+]);
+
+function normalizeAttrKeySlug(value: string): string {
+  return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function matchSingleOptionValue(clean: string, options: string[]): string {
+  if (!clean) return '';
   const exact = options.find((o) => o === clean);
   if (exact) return exact;
-  const ci = options.find((o) => o.toLowerCase() === clean.toLowerCase());
+  const low = clean.toLowerCase();
+  const ci = options.find((o) => o.toLowerCase() === low);
   if (ci) return ci;
-  const partial = options.find(
-    (o) => o.toLowerCase().includes(clean.toLowerCase()) || clean.toLowerCase().includes(o.toLowerCase())
-  );
-  if (partial) return partial;
+  const slug = normalizeAttrKeySlug(clean);
+  if (slug.length >= 2) {
+    const bySlug = options.find((o) => normalizeAttrKeySlug(o) === slug);
+    if (bySlug) return bySlug;
+  }
+  if (low.length >= 2) {
+    const partial = options.find((o) => {
+      const oLow = o.trim().toLowerCase();
+      return oLow.length >= 2 && (oLow.includes(low) || low.includes(oLow));
+    });
+    if (partial) return partial;
+  }
+  return '';
+}
+
+function matchAllowedOption(rawValue: string, options: string[], isRequired: boolean): string {
+  const clean = rawValue.trim();
+  if (clean) {
+    const direct = matchSingleOptionValue(clean, options);
+    if (direct) return direct;
+    const segments = clean.split(/[,;/|]+/).map((s) => s.trim()).filter(Boolean);
+    for (const seg of segments) {
+      const segMatch = matchSingleOptionValue(seg, options);
+      if (segMatch) return segMatch;
+    }
+  }
   if (isRequired) {
     const safeDefault = options.find((o) =>
-      /^(other|none|no brand|no warranty|not specified|multicolor)$/i.test(o.trim())
+      /^(no brand|no warranty|none|other|not specified|multicolor)$/i.test(o.trim())
     );
     return safeDefault || '';
   }
   return '';
+}
+
+export function mapAiAttributeValuesToSpecs(
+  attributes: MarketplaceAttribute[],
+  rawEntries: unknown
+): Record<string, string | number | boolean> {
+  const byExactName = new Map<string, MarketplaceAttribute>();
+  const byLowerName = new Map<string, MarketplaceAttribute>();
+  const byLowerLabel = new Map<string, MarketplaceAttribute>();
+  const bySlug = new Map<string, MarketplaceAttribute>();
+
+  for (const attr of attributes) {
+    const trimmedName = (attr.name || '').trim();
+    if (!trimmedName) continue;
+    byExactName.set(trimmedName, attr);
+    const lowName = trimmedName.toLowerCase();
+    if (!byLowerName.has(lowName)) byLowerName.set(lowName, attr);
+    const lowLabel = (attr.label || '').trim().toLowerCase();
+    if (lowLabel && !byLowerLabel.has(lowLabel)) byLowerLabel.set(lowLabel, attr);
+    const nameSlug = normalizeAttrKeySlug(trimmedName);
+    if (nameSlug && !bySlug.has(nameSlug)) bySlug.set(nameSlug, attr);
+    const labelSlug = normalizeAttrKeySlug(attr.label || '');
+    if (labelSlug && !bySlug.has(labelSlug)) bySlug.set(labelSlug, attr);
+  }
+
+  const mappedAttributes: Record<string, string | number | boolean> = {};
+  if (!Array.isArray(rawEntries)) return mappedAttributes;
+
+  for (const entry of rawEntries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as { name?: unknown; value?: unknown };
+    if (typeof rec.name !== 'string') continue;
+    const keyTrim = rec.name.trim();
+    if (!keyTrim) continue;
+    const keyLower = keyTrim.toLowerCase();
+    const spec =
+      byExactName.get(keyTrim) ||
+      byLowerName.get(keyLower) ||
+      byLowerLabel.get(keyLower) ||
+      bySlug.get(normalizeAttrKeySlug(keyTrim));
+    if (!spec) continue;
+
+    const rawValues = Array.isArray(rec.value)
+      ? rec.value.map((v) => (v === undefined || v === null ? '' : String(v).trim())).filter(Boolean)
+      : rec.value === undefined || rec.value === null
+        ? []
+        : [String(rec.value).trim()].filter(Boolean);
+    const rawStr = rawValues.join(', ');
+
+    if (spec.inputType === 'boolean') {
+      if (/^(true|yes|1)$/i.test(rawStr)) mappedAttributes[spec.name] = true;
+      else if (/^(false|no|0)$/i.test(rawStr)) mappedAttributes[spec.name] = false;
+    } else if (spec.inputType === 'number') {
+      const normalized = rawStr.replace(/,/g, '');
+      const directNum = Number(normalized);
+      if (normalized && Number.isFinite(directNum)) {
+        mappedAttributes[spec.name] = directNum;
+      } else {
+        const match = normalized.match(/-?\d+(?:\.\d+)?/);
+        const extracted = match ? Number(match[0]) : NaN;
+        if (Number.isFinite(extracted)) {
+          mappedAttributes[spec.name] = extracted;
+        }
+      }
+    } else if (spec.inputType === 'select' && Array.isArray(spec.options) && spec.options.length > 0) {
+      let matched = matchAllowedOption(rawStr, spec.options, false);
+      if (!matched && rawValues.length > 1) {
+        for (const candidateVal of rawValues) {
+          matched = matchAllowedOption(candidateVal, spec.options, false);
+          if (matched) break;
+        }
+      }
+      if (!matched && spec.required) {
+        matched = matchAllowedOption(rawStr, spec.options, true);
+      }
+      if (matched) {
+        mappedAttributes[spec.name] = matched;
+      }
+    } else if (rawStr) {
+      mappedAttributes[spec.name] = rawStr.slice(0, 500);
+    }
+  }
+
+  return mappedAttributes;
 }
 
 export async function fillMarketplaceListingFieldsWithGemini(params: {
@@ -929,7 +1142,11 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
     .filter(Boolean)
     .join(' ');
 
-  const targetAttrs = params.attributes.slice(0, 60).map((attr) => ({
+  const prioritizedAttrs = params.attributes
+    .filter((attr) => !CORE_LISTING_ATTR_KEYS_LOWER.has(attr.name.trim().toLowerCase()))
+    .sort((a, b) => Number(Boolean(b.required)) - Number(Boolean(a.required)));
+
+  const targetAttrs = prioritizedAttrs.slice(0, 80).map((attr) => ({
     name: attr.name,
     label: attr.label,
     required: attr.required,
@@ -961,7 +1178,7 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
       ? `Current Form Values: ${JSON.stringify(params.existingValues).slice(0, 1500)}`
       : '',
     '',
-    'Marketplace Category Attributes to fill (MUST return exact option strings when options are given; fill EVERY required=true attribute):',
+    'Marketplace Category Attributes to fill (for each entry in attributeValues, set "name" to the EXACT attribute "name" key below — NOT "label". When "options" are provided, return an EXACT option string. Fill EVERY required=true attribute AND every relevant optional attribute you can determine from the title, description, images, or web search):',
     JSON.stringify(targetAttrs),
   ]
     .filter(Boolean)
@@ -1034,36 +1251,7 @@ export async function fillMarketplaceListingFieldsWithGemini(params: {
     listingFields?: Record<string, unknown>;
   }>(text);
 
-  const attrMap = new Map<string, MarketplaceAttribute>();
-  for (const attr of params.attributes) {
-    attrMap.set(attr.name, attr);
-  }
-
-  const mappedAttributes: Record<string, string | number | boolean> = {};
-  if (Array.isArray(parsed.attributeValues)) {
-    for (const entry of parsed.attributeValues) {
-      if (!entry || typeof entry.name !== 'string') continue;
-      const spec = attrMap.get(entry.name.trim());
-      if (!spec) continue;
-      const rawStr = entry.value === undefined || entry.value === null ? '' : String(entry.value).trim();
-      if (spec.inputType === 'boolean') {
-        if (/^(true|yes|1)$/i.test(rawStr)) mappedAttributes[spec.name] = true;
-        else if (/^(false|no|0)$/i.test(rawStr)) mappedAttributes[spec.name] = false;
-      } else if (spec.inputType === 'number') {
-        const num = Number(rawStr);
-        if (rawStr && Number.isFinite(num)) {
-          mappedAttributes[spec.name] = num;
-        }
-      } else if (spec.inputType === 'select' && Array.isArray(spec.options) && spec.options.length > 0) {
-        const matched = matchAllowedOption(rawStr, spec.options, spec.required);
-        if (matched) {
-          mappedAttributes[spec.name] = matched;
-        }
-      } else if (rawStr) {
-        mappedAttributes[spec.name] = rawStr.slice(0, 500);
-      }
-    }
-  }
+  const mappedAttributes = mapAiAttributeValuesToSpecs(params.attributes, parsed.attributeValues);
 
   const lf = parsed.listingFields && typeof parsed.listingFields === 'object' ? parsed.listingFields : {};
 

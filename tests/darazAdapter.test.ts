@@ -732,4 +732,44 @@ describe('DarazAdapter live and demo operations (mocked network)', () => {
 
     assert.equal(fetchMock.mock.callCount(), 0);
   });
+
+  it('normalizes live fetchAttributes mandatory flags, input types, and deduplicated options with enName fallback', async () => {
+    mock.method(globalThis, 'fetch', async () =>
+      jsonResponse({
+        code: '0',
+        data: [
+          { name: 'optional_note', label: 'Note', is_mandatory: 0, input_type: 'text' },
+          {
+            name: 'color_family',
+            label: 'Color Family',
+            is_mandatory: '1',
+            input_type: 'singleSelect',
+            options: [
+              { name: ' Black ' },
+              { name: 'Black' },
+              { name: '', enName: 'White' },
+              'Blue',
+            ],
+          },
+          { name: 'is_waterproof', label: 'Waterproof', is_mandatory: true, input_type: 'boolean' },
+          { name: 'battery_mah', label: 'Battery', is_mandatory: 0, input_type: 'numeric' },
+        ],
+      })
+    );
+
+    const res = await adapter.fetchAttributes(makeCtx(), '101');
+    assert.equal(res.isDemoMock, false);
+    assert.equal(res.attributes.length, 4);
+    // Required attributes sorted first
+    assert.equal(res.attributes[0].required, true);
+    assert.equal(res.attributes[1].required, true);
+    const color = res.attributes.find((a) => a.name === 'color_family');
+    assert.ok(color);
+    assert.equal(color.inputType, 'select');
+    assert.deepEqual(color.options, ['Black', 'White', 'Blue']);
+    const waterproof = res.attributes.find((a) => a.name === 'is_waterproof');
+    assert.equal(waterproof?.inputType, 'boolean');
+    const battery = res.attributes.find((a) => a.name === 'battery_mah');
+    assert.equal(battery?.inputType, 'number');
+  });
 });

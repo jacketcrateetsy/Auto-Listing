@@ -1014,7 +1014,7 @@ export class DarazAdapter implements MarketplaceAdapter {
         const res = await fetch(`${baseUrl.toString().replace(/\/$/, '')}/category/tree/get?${params.toString()}`, {
           method: 'GET',
           redirect: 'error',
-          signal: AbortSignal.timeout(12000),
+          signal: AbortSignal.timeout(20000),
         });
         const body = await parseJsonEnvelope<DarazCategoryNode[]>(res);
         if (!res.ok) {
@@ -1031,7 +1031,7 @@ export class DarazAdapter implements MarketplaceAdapter {
               : 'Daraz category API returned an invalid response.'
           );
         }
-        const flattened = flattenDarazCategoryTree(body.data, '', 15000);
+        const flattened = flattenDarazCategoryTree(body.data, '', 50000);
         const leafOnly = flattened.filter((c) => c.leaf);
         pool = leafOnly.length > 0 ? leafOnly : flattened;
         if (darazCategoryTreeCache.size >= DARAZ_CATEGORY_CACHE_MAX_ENTRIES) {
@@ -1044,7 +1044,7 @@ export class DarazAdapter implements MarketplaceAdapter {
         });
       }
 
-      const matched = searchDarazCategories(pool, q, 100);
+      const matched = searchDarazCategories(pool, q, 150);
       return { isDemoMock: false, categories: matched };
     }
 
@@ -1075,15 +1075,15 @@ export class DarazAdapter implements MarketplaceAdapter {
       const res = await fetch(`${baseUrl.toString().replace(/\/$/, '')}/category/attributes/get?${params.toString()}`, {
         method: 'GET',
         redirect: 'error',
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(15000),
       });
       const body = await parseJsonEnvelope<
         Array<{
           name?: string;
           label?: string;
-          is_mandatory?: number;
+          is_mandatory?: number | string | boolean;
           input_type?: string;
-          options?: Array<{ name?: string }>;
+          options?: Array<{ name?: string; enName?: string } | string>;
         }>
       >(res);
       if (!res.ok) {
@@ -1100,24 +1100,43 @@ export class DarazAdapter implements MarketplaceAdapter {
             : 'Daraz attributes API returned an invalid response.'
         );
       }
+      const isMandatoryFlag = (val: unknown): boolean => val === 1 || val === '1' || val === true;
       const mappedAttrs: MarketplaceAttribute[] = (Array.isArray(body.data) ? body.data : [])
         .filter((a) => typeof a?.name === 'string' && a.name.trim() !== '')
-        .sort((a, b) => Number(b?.is_mandatory === 1) - Number(a?.is_mandatory === 1))
-        .slice(0, 80)
+        .sort((a, b) => Number(isMandatoryFlag(b?.is_mandatory)) - Number(isMandatoryFlag(a?.is_mandatory)))
+        .slice(0, 120)
         .map((a) => {
-          const opts = Array.isArray(a.options)
-            ? a.options.map((o) => o?.name || '').filter(Boolean)
-            : [];
+          const seenOpts = new Set<string>();
+          const opts: string[] = [];
+          if (Array.isArray(a.options)) {
+            for (const o of a.options) {
+              const rawOpt =
+                typeof o === 'string'
+                  ? o
+                  : typeof o?.name === 'string' && o.name.trim()
+                    ? o.name
+                    : typeof o?.enName === 'string'
+                      ? o.enName
+                      : '';
+              const cleanOpt = rawOpt.trim();
+              if (!cleanOpt || seenOpts.has(cleanOpt)) continue;
+              seenOpts.add(cleanOpt);
+              opts.push(cleanOpt);
+            }
+          }
+          const inputTypeLower = (a.input_type || '').trim().toLowerCase();
           return {
             name: a.name!.trim(),
             label: (a.label || a.name!).trim(),
-            required: a.is_mandatory === 1,
+            required: isMandatoryFlag(a.is_mandatory),
             inputType:
               opts.length > 0
                 ? 'select'
-                : a.input_type === 'numeric'
+                : inputTypeLower === 'numeric' || inputTypeLower === 'number'
                   ? 'number'
-                  : 'text',
+                  : inputTypeLower === 'bool' || inputTypeLower === 'boolean'
+                    ? 'boolean'
+                    : 'text',
             options: opts.length > 0 ? opts : undefined,
           };
         });

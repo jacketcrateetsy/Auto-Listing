@@ -77,6 +77,12 @@ function mapErrorStatus(message: string, fallback = 500): number {
   if (message.startsWith('Invalid ') || message.startsWith('Provide at least') || message.startsWith('Unsupported ')) {
     return 400;
   }
+  if (/resource_exhausted|quota|rate[- ]limit|too many requests|"code"\s*:\s*429|\(429\)/i.test(message)) {
+    return 429;
+  }
+  if (/timed out|deadline|"code"\s*:\s*503|service unavailable|overloaded/i.test(message)) {
+    return 503;
+  }
   return fallback;
 }
 

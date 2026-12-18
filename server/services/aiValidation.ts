@@ -581,13 +581,20 @@ export function validateSelectCategoryBody(
     return { ok: false, status: 400, error: 'At most 150 candidate categories are allowed.' };
   }
   const candidates: Array<{ id: string; name: string; path: string; leaf: boolean }> = [];
+  const seenIds = new Set<string>();
   for (let i = 0; i < body.candidates.length; i++) {
     const raw = body.candidates[i];
     if (!isPlainObject(raw)) continue;
-    const id = typeof raw.id === 'string' ? raw.id.trim().slice(0, 120) : '';
+    const id =
+      typeof raw.id === 'string'
+        ? raw.id.trim().slice(0, 120)
+        : typeof raw.id === 'number' && Number.isFinite(raw.id)
+          ? String(raw.id).trim().slice(0, 120)
+          : '';
     const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 200) : '';
     const catPath = typeof raw.path === 'string' ? raw.path.trim().slice(0, 400) : name;
-    if (!id || !name) continue;
+    if (!id || !name || seenIds.has(id)) continue;
+    seenIds.add(id);
     candidates.push({ id, name, path: catPath, leaf: raw.leaf !== false });
   }
   if (candidates.length === 0) {

@@ -84,7 +84,7 @@ const DEDICATED_CORE_ATTR_KEYS = new Set([
   'description',
   'short_description',
   'brand',
-  'SellerSku',
+  'sellersku',
   'price',
   'quantity',
   'special_price',
@@ -93,8 +93,9 @@ const DEDICATED_CORE_ATTR_KEYS = new Set([
 const XML_TAG_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 
 function isDedicatedCoreAttr(attrName: string): boolean {
-  if (DEDICATED_CORE_ATTR_KEYS.has(attrName)) return true;
-  if (/^package_(weight|length|width|height)$/i.test(attrName)) return true;
+  const lower = attrName.trim().toLowerCase();
+  if (DEDICATED_CORE_ATTR_KEYS.has(lower)) return true;
+  if (/^package_(weight|length|width|height)$/.test(lower)) return true;
   return false;
 }
 
@@ -191,19 +192,52 @@ function matchHazmatOption(dangerousGoods: string, options: string[]): string | 
 function ensureCategoryInList(
   list: MarketplaceCategory[],
   categoryId: string,
-  categoryName: string
+  categoryName: string,
+  categoryPath?: string
 ): MarketplaceCategory[] {
-  if (!categoryId) return list;
-  if (list.some((c) => c.id === categoryId)) return list;
+  const cleanId = String(categoryId ?? '').trim();
+  if (!cleanId) return list;
+  if (list.some((c) => String(c.id).trim() === cleanId)) return list;
   return [
     {
-      id: categoryId,
-      name: categoryName || categoryId,
-      path: categoryName || `Category ${categoryId}`,
+      id: cleanId,
+      name: categoryName || cleanId,
+      path: categoryPath || categoryName || `Category ${cleanId}`,
       leaf: true,
     },
     ...list,
   ];
+}
+
+function buildCategoryFallbackQueries(rawTitle: string): string[] {
+  const clean = (rawTitle || '').trim().slice(0, 120);
+  if (!clean) return [''];
+  const words = clean.split(/\s+/).filter(Boolean);
+  const longestWords = [...words]
+    .map((w) => w.replace(/[^A-Za-z0-9]+/g, ''))
+    .filter((w) => w.length >= 4)
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 2);
+  const lastWord = words.length > 1 ? words[words.length - 1].replace(/[^A-Za-z0-9]+/g, '') : '';
+  const candidates = [
+    clean,
+    words.slice(0, 3).join(' '),
+    words.length > 3 ? words.slice(-3).join(' ') : '',
+    lastWord.length >= 3 ? lastWord : '',
+    ...longestWords,
+  ];
+  const seen = new Set<string>();
+  const queries: string[] = [];
+  for (const item of candidates) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    queries.push(trimmed);
+  }
+  queries.push('');
+  return queries;
 }
 
 function buildStoreRef(store: StoreConnection, uid: string) {
@@ -304,6 +338,14 @@ export function ListingWorkflowView({
   const [aiPicking, setAiPicking] = useState(false);
   const [aiFilling, setAiFilling] = useState(false);
   const [aiNote, setAiNote] = useState('');
+  const [categoryStatus, setCategoryStatus] = useState<{
+    tone: 'success' | 'error' | 'info';
+    message: string;
+  } | null>(null);
+  const [attributeStatus, setAttributeStatus] = useState<{
+    tone: 'success' | 'error' | 'info';
+    message: string;
+  } | null>(null);
   const [webSources, setWebSources] = useState<AiWebSource[]>([]);
 
   // Publish & history action state
@@ -323,6 +365,10 @@ export function ListingWorkflowView({
   const runIdRef = useRef(0);
   const autoMappedKeyRef = useRef('');
   const skipNextAttrFetchRef = useRef('');
+  const mappedCategoryIdRef = useRef('');
+  const mappedAttributesRef = useRef(mappedAttributes);
+  const userClearedStoreRef = useRef(false);
+  const lastSearchedQueryRef = useRef('');
   const editingListingRef = useRef<MarketplaceListing | null>(null);
   const productsRef = useRef(products);
   const storesRef = useRef(stores);
@@ -330,12 +376,18 @@ export function ListingWorkflowView({
   productsRef.current = products;
   storesRef.current = stores;
   listingsRef.current = listings;
+  mappedCategoryIdRef.current = mappedCategoryId;
+  mappedAttributesRef.current = mappedAttributes;
 
   useEffect(() => {
     if (initialProductId) {
       setSelectedProductId(initialProductId);
       setActiveEditingListingId(null);
       autoMappedKeyRef.current = '';
+      skipNextAttrFetchRef.current = '';
+      userClearedStoreRef.current = false;
+      setCategoryStatus(null);
+      setAttributeStatus(null);
     }
   }, [initialProductId]);
 
@@ -343,6 +395,29 @@ export function ListingWorkflowView({
   const selectedStore = stores.find((s) => s.id === selectedStoreId) || null;
   const hasSelectedProduct = Boolean(selectedProduct);
   const hasSelectedStore = Boolean(selectedStore);
+
+  // Auto-select the product's target store (or the sole connected store) so category mapping starts automatically
+  useEffect(() => {
+    if (userClearedStoreRef.current) return;
+    if (selectedStoreId && stores.some((s) => s.id === selectedStoreId)) return;
+    const preferredStoreId =
+      selectedProduct?.aiMetadata?.targetStoreId ||
+      selectedProduct?.aiMetadata?.marketplaceAdaptation?.storeId ||
+      '';
+    if (preferredStoreId && stores.some((s) => s.id === preferredStoreId)) {
+      setSelectedStoreId(preferredStoreId);
+      return;
+    }
+    if (stores.length === 1) {
+      setSelectedStoreId(stores[0].id);
+    }
+  }, [
+    selectedStoreId,
+    selectedProduct?.id,
+    selectedProduct?.aiMetadata?.targetStoreId,
+    selectedProduct?.aiMetadata?.marketplaceAdaptation?.storeId,
+    stores,
+  ]);
 
   const existingListing =
     selectedProduct && selectedStore
@@ -405,6 +480,15 @@ export function ListingWorkflowView({
     videoUrl,
   });
 
+  const beginWorkflowRun = () => {
+    const runId = ++runIdRef.current;
+    setLoadingCategories(false);
+    setAiPicking(false);
+    setLoadingAttributes(false);
+    setAiFilling(false);
+    return runId;
+  };
+
   const fetchStoreCategories = async (
     store: StoreConnection,
     uid: string,
@@ -420,7 +504,15 @@ export function ListingWorkflowView({
         },
       }
     );
-    return Array.isArray(res.categories) ? res.categories : [];
+    if (!Array.isArray(res.categories)) return [];
+    return res.categories
+      .map((c) => ({
+        id: String(c?.id ?? '').trim(),
+        name: String(c?.name ?? '').trim(),
+        path: String(c?.path || c?.name || '').trim(),
+        leaf: c?.leaf !== false,
+      }))
+      .filter((c) => c.id && c.name);
   };
 
   const fetchCategoryAttributes = async (
@@ -434,7 +526,7 @@ export function ListingWorkflowView({
         method: 'POST',
         body: {
           store: buildStoreRef(store, uid),
-          categoryId,
+          categoryId: String(categoryId).trim(),
         },
       }
     );
@@ -452,6 +544,12 @@ export function ListingWorkflowView({
   ) => {
     if (!user || !categoryName.trim()) return;
     setAiFilling(true);
+    setAttributeStatus(null);
+    const targetAttrsForAi = fetchedAttrs
+      .filter((a) => !isDedicatedCoreAttr(a.name))
+      .sort((a, b) => Number(Boolean(b.required)) - Number(Boolean(a.required)))
+      .slice(0, 80);
+
     try {
       const sanitizedProdAttrs = sanitizeScalarRecord(product.attributes || {}, 60, 1000);
       const sanitizedExisting = sanitizeScalarRecord(stripInternalAttributes(snapshotMapped), 100, 1000);
@@ -476,7 +574,7 @@ export function ListingWorkflowView({
           },
           attributes: sanitizedProdAttrs,
         },
-        attributes: fetchedAttrs.slice(0, 80).map((a) => ({
+        attributes: targetAttrsForAi.map((a) => ({
           name: a.name,
           label: a.label,
           required: Boolean(a.required),
@@ -572,23 +670,69 @@ export function ListingWorkflowView({
         setWebSources(validSources.slice(0, 12));
       }
 
-      const filledAttrCount = Object.keys(aiMapped).length;
+      const filledVisibleCount = targetAttrsForAi.filter((a) =>
+        Object.prototype.hasOwnProperty.call(aiMapped, a.name)
+      ).length;
       const modelTag = res.modelUsed ? ` (${res.modelUsed})` : '';
       const srcTag = validSources.length > 0 ? ` using ${validSources.length} web source(s)` : '';
+      const summaryMsg =
+        targetAttrsForAi.length === 0
+          ? `AI checked and filled missing listing details for "${categoryName}"${srcTag}${modelTag}.`
+          : filledVisibleCount > 0
+            ? `AI filled ${filledVisibleCount} of ${targetAttrsForAi.length} attribute(s) for "${categoryName}"${srcTag}${modelTag}.`
+            : `AI updated listing details for "${categoryName}"${modelTag}, but could not confirm values for the ${targetAttrsForAi.length} category attribute(s). Review or retry.`;
+      setAttributeStatus({
+        tone: targetAttrsForAi.length === 0 || filledVisibleCount > 0 ? 'success' : 'info',
+        message: summaryMsg,
+      });
       setAiNote((prev) => {
         const prefix = prev ? `${prev} · ` : '';
-        return `${prefix}AI filled ${filledAttrCount} attribute(s) for "${categoryName}"${srcTag}${modelTag}.`;
+        return `${prefix}AI filled ${filledVisibleCount}/${targetAttrsForAi.length} attribute(s) for "${categoryName}"${srcTag}${modelTag}.`;
       });
     } catch (err) {
       if (runId !== runIdRef.current) return;
-      setFeedback({
-        tone: 'error',
-        message: `AI attribute fill failed: ${formatErrorMessage(err, 'Could not auto-fill attributes.')}`,
-      });
+      const message = `AI attribute fill failed: ${formatErrorMessage(err, 'Could not auto-fill attributes.')}`;
+      setAttributeStatus({ tone: 'error', message });
+      setFeedback({ tone: 'error', message });
     } finally {
       if (runId === runIdRef.current) {
         setAiFilling(false);
       }
+    }
+  };
+
+  const loadAttributesAndAiFill = async (
+    store: StoreConnection,
+    product: UniversalProduct | null,
+    categoryId: string,
+    categoryName: string,
+    snapshot: EditableFieldSnapshot,
+    baseMapped: Record<string, string | number | boolean>,
+    runId: number
+  ) => {
+    if (!user || !categoryId) return;
+    setLoadingAttributes(true);
+    setAttributeStatus(null);
+    let fetchedAttrs: MarketplaceAttribute[] = [];
+    try {
+      fetchedAttrs = await fetchCategoryAttributes(store, user.uid, categoryId);
+      if (runId !== runIdRef.current) return;
+      setAttributes(fetchedAttrs);
+    } catch (err) {
+      if (runId !== runIdRef.current) return;
+      setAttributes([]);
+      const message = `Failed to load category attributes: ${formatErrorMessage(err)}`;
+      setAttributeStatus({ tone: 'error', message });
+      setFeedback({ tone: 'error', message });
+      return;
+    } finally {
+      if (runId === runIdRef.current) {
+        setLoadingAttributes(false);
+      }
+    }
+
+    if (product) {
+      await runAiFillAttributes(store, product, categoryName, fetchedAttrs, snapshot, baseMapped, runId);
     }
   };
 
@@ -598,57 +742,64 @@ export function ListingWorkflowView({
     snapshot?: EditableFieldSnapshot;
     mapped?: Record<string, string | number | boolean>;
     title?: string;
+    useExistingCategories?: boolean;
   }) => {
     const store = opts?.store || selectedStore;
     const product = opts?.product || selectedProduct;
     if (!user || !store || !product) return;
 
     const snapshot = opts?.snapshot || getCurrentSnapshot();
-    const baseMapped = opts?.mapped || mappedAttributes;
-    const runId = ++runIdRef.current;
+    const baseMapped = opts?.mapped || mappedAttributesRef.current;
+    const runId = beginWorkflowRun();
 
     setAiPicking(true);
-    setLoadingCategories(true);
     setFeedback(null);
+    setCategoryStatus(null);
+    setAttributeStatus(null);
     setAiNote('');
 
     try {
-      const titleToSearch = (opts?.title || snapshot.listingTitle || product.name || '').trim().slice(0, 120);
-      setCategoryQuery(titleToSearch);
+      const titleToSearch = (opts?.title ?? (snapshot.listingTitle || product.name || '')).trim().slice(0, 120);
+      let cats: MarketplaceCategory[] = [];
+      let matchedQuery = titleToSearch;
 
-      let cats = titleToSearch ? await fetchStoreCategories(store, user.uid, titleToSearch) : [];
-      if (runId !== runIdRef.current) return;
-
-      if (cats.length === 0 && titleToSearch) {
-        const shortQuery = titleToSearch.split(/\s+/).filter(Boolean).slice(0, 3).join(' ');
-        if (shortQuery && shortQuery !== titleToSearch) {
-          cats = await fetchStoreCategories(store, user.uid, shortQuery);
+      if (opts?.useExistingCategories && categories.length > 0) {
+        cats = categories;
+      } else {
+        setLoadingCategories(true);
+        setCategoryQuery(titleToSearch);
+        const queries = buildCategoryFallbackQueries(titleToSearch);
+        for (const q of queries) {
+          const found = await fetchStoreCategories(store, user.uid, q);
           if (runId !== runIdRef.current) return;
+          if (found.length > 0) {
+            cats = found;
+            matchedQuery = q;
+            break;
+          }
         }
+        lastSearchedQueryRef.current = titleToSearch;
+        setCategories(cats);
+        setLoadingCategories(false);
       }
 
       if (cats.length === 0) {
-        cats = await fetchStoreCategories(store, user.uid, '');
-        if (runId !== runIdRef.current) return;
-      }
-
-      setCategories(cats);
-      setLoadingCategories(false);
-
-      if (cats.length === 0) {
-        setFeedback({
-          tone: 'error',
-          message: `No categories were returned by ${store.displayName}. Verify your store connection or search with a different keyword.`,
-        });
+        autoMappedKeyRef.current = '';
+        const message = `No categories were returned by ${store.displayName}. Verify your store connection or search with a different keyword.`;
+        setCategoryStatus({ tone: 'error', message });
+        setFeedback({ tone: 'error', message });
         return;
       }
+
+      const leafCats = cats.filter((c) => c.leaf !== false);
+      const candidatePool = (leafCats.length > 0 ? leafCats : cats).slice(0, 150);
 
       let picked: MarketplaceCategory | undefined;
       let pickReason = '';
       let pickModel = '';
 
-      if (cats.length === 1) {
-        picked = cats[0];
+      if (candidatePool.length === 1) {
+        picked = candidatePool[0];
         pickReason = 'Only matching category returned.';
       } else {
         try {
@@ -660,8 +811,8 @@ export function ListingWorkflowView({
               description: (snapshot.description || product.description || '').slice(0, 4000),
               brand: (snapshot.brand || product.brand || '').trim().slice(0, 120),
               imageRefs: (product.images || []).slice(0, 1),
-              candidates: cats.slice(0, 150).map((c) => ({
-                id: c.id,
+              candidates: candidatePool.map((c) => ({
+                id: String(c.id),
                 name: c.name,
                 path: c.path,
                 leaf: c.leaf,
@@ -669,66 +820,61 @@ export function ListingWorkflowView({
             },
           });
           if (runId !== runIdRef.current) return;
-          picked = cats.find((c) => c.id === aiPick.categoryId);
+          const chosenId = String(aiPick.categoryId ?? '').trim();
+          picked =
+            cats.find((c) => String(c.id) === chosenId) ||
+            candidatePool.find((c) => String(c.id) === chosenId);
           pickReason = aiPick.reason || '';
           pickModel = aiPick.modelUsed || '';
         } catch (err) {
           if (runId !== runIdRef.current) return;
+          autoMappedKeyRef.current = '';
           setMappedCategoryId('');
           setMappedCategoryName('');
-          setFeedback({
-            tone: 'error',
-            message: `AI category selection failed: ${formatErrorMessage(err, 'Select a category manually from the dropdown below.')}`,
-          });
+          setAttributes([]);
+          const message = `AI category selection failed: ${formatErrorMessage(err, 'Select a category manually from the dropdown below.')}`;
+          setCategoryStatus({ tone: 'error', message });
+          setFeedback({ tone: 'error', message });
           return;
         }
       }
 
       if (!picked) {
+        autoMappedKeyRef.current = '';
         setMappedCategoryId('');
         setMappedCategoryName('');
-        setFeedback({
-          tone: 'info',
-          message: 'AI could not match an exact category from the dropdown. Please choose one manually.',
-        });
+        setAttributes([]);
+        const message = 'AI could not match an exact category from the dropdown. Please choose one manually.';
+        setCategoryStatus({ tone: 'info', message });
+        setFeedback({ tone: 'info', message });
         return;
       }
 
-      skipNextAttrFetchRef.current = `${store.id}:${picked.id}`;
-      setMappedCategoryId(picked.id);
-      setMappedCategoryName(picked.name);
-      setAiNote(
-        `AI selected "${picked.path}"${pickReason ? ` — ${pickReason}` : ''}${pickModel ? ` (${pickModel})` : ''}`
-      );
+      const pickedId = String(picked.id).trim();
+      const pickedName = picked.name || picked.path || pickedId;
+      setCategories(ensureCategoryInList(cats, pickedId, pickedName, picked.path));
+      skipNextAttrFetchRef.current =
+        String(mappedCategoryIdRef.current) !== pickedId ? `${store.id}:${pickedId}` : '';
+      setMappedCategoryId(pickedId);
+      setMappedCategoryName(pickedName);
+      const broadenedNote =
+        !opts?.useExistingCategories && titleToSearch && matchedQuery.toLowerCase() !== titleToSearch.toLowerCase()
+          ? matchedQuery
+            ? ` (matched via "${matchedQuery}")`
+            : ' (broadened search)'
+          : '';
+      const pickSummary = `AI selected "${picked.path || pickedName}"${broadenedNote}${pickReason ? ` — ${pickReason}` : ''}${pickModel ? ` (${pickModel})` : ''}`;
+      setCategoryStatus({ tone: 'success', message: pickSummary });
+      setAiNote(pickSummary);
       setAiPicking(false);
 
-      setLoadingAttributes(true);
-      let fetchedAttrs: MarketplaceAttribute[] = [];
-      try {
-        fetchedAttrs = await fetchCategoryAttributes(store, user.uid, picked.id);
-        if (runId !== runIdRef.current) return;
-        setAttributes(fetchedAttrs);
-      } catch (err) {
-        if (runId !== runIdRef.current) return;
-        setAttributes([]);
-        setFeedback({
-          tone: 'error',
-          message: `Failed to load category attributes: ${formatErrorMessage(err)}`,
-        });
-        return;
-      } finally {
-        if (runId === runIdRef.current) {
-          setLoadingAttributes(false);
-        }
-      }
-
-      await runAiFillAttributes(store, product, picked.name, fetchedAttrs, snapshot, baseMapped, runId);
+      await loadAttributesAndAiFill(store, product, pickedId, pickedName, snapshot, baseMapped, runId);
     } catch (err) {
       if (runId !== runIdRef.current) return;
-      setFeedback({
-        tone: 'error',
-        message: formatErrorMessage(err, 'Failed to search categories or auto-fill listing fields.'),
-      });
+      autoMappedKeyRef.current = '';
+      const message = formatErrorMessage(err, 'Failed to search categories or auto-fill listing fields.');
+      setCategoryStatus({ tone: 'error', message });
+      setFeedback({ tone: 'error', message });
     } finally {
       if (runId === runIdRef.current) {
         setLoadingCategories(false);
@@ -769,29 +915,42 @@ export function ListingWorkflowView({
           ? product.aiMetadata.webSources.filter((s) => isSafeHttpUrl(s.url))
           : []
       );
+      autoMappedKeyRef.current = '';
+      skipNextAttrFetchRef.current = '';
       setCategories([]);
       setAttributes([]);
       setMappedCategoryId('');
       setMappedCategoryName('');
+      setCategoryStatus(null);
+      setAttributeStatus(null);
       return;
     }
 
     if (!user || !store) {
+      autoMappedKeyRef.current = '';
+      skipNextAttrFetchRef.current = '';
       setCategories([]);
       setAttributes([]);
       setMappedCategoryId('');
       setMappedCategoryName('');
+      setCategoryStatus(null);
+      setAttributeStatus(null);
       return;
     }
 
     // Store selected, no product yet: load initial category list
     if (!product) {
-      const runId = ++runIdRef.current;
+      const runId = beginWorkflowRun();
+      autoMappedKeyRef.current = '';
+      skipNextAttrFetchRef.current = '';
       setLoadingCategories(true);
       setMappedCategoryId('');
       setMappedCategoryName('');
       setAttributes([]);
       setCategoryQuery('');
+      setCategoryStatus(null);
+      setAttributeStatus(null);
+      lastSearchedQueryRef.current = '';
       fetchStoreCategories(store, user.uid, '')
         .then((cats) => {
           if (runId !== runIdRef.current) return;
@@ -799,10 +958,9 @@ export function ListingWorkflowView({
         })
         .catch((err) => {
           if (runId !== runIdRef.current) return;
-          setFeedback({
-            tone: 'error',
-            message: `Failed to load marketplace categories: ${formatErrorMessage(err)}`,
-          });
+          const message = `Failed to load marketplace categories: ${formatErrorMessage(err)}`;
+          setCategoryStatus({ tone: 'error', message });
+          setFeedback({ tone: 'error', message });
         })
         .finally(() => {
           if (runId === runIdRef.current) setLoadingCategories(false);
@@ -845,10 +1003,13 @@ export function ListingWorkflowView({
       setMappedAttributes(restoredMapped);
       setUserConfirmed(false);
 
-      const catId = restoredListing.mappedCategoryId || '';
+      const catId = String(restoredListing.mappedCategoryId || '').trim();
       const catName = restoredListing.mappedCategoryName || '';
+      skipNextAttrFetchRef.current = '';
       setMappedCategoryId(catId);
       setMappedCategoryName(catName);
+      setCategoryStatus(null);
+      setAttributeStatus(null);
       if (!catId) setAttributes([]);
 
       if (pendingEdit?.errorMessage) {
@@ -858,9 +1019,22 @@ export function ListingWorkflowView({
         });
       }
 
-      const runId = ++runIdRef.current;
+      if (!catId) {
+        autoMappedKeyRef.current = `${product.id}:${store.id}`;
+        void handleAiPickCategoryAndFill({
+          store,
+          product,
+          snapshot: restoredSnap,
+          mapped: restoredMapped,
+          title: restoredSnap.listingTitle || product.name,
+        });
+        return;
+      }
+
+      const runId = beginWorkflowRun();
       const searchSeed = (catName || restoredSnap.listingTitle || product.name || '').trim().slice(0, 120);
       setCategoryQuery(searchSeed);
+      lastSearchedQueryRef.current = searchSeed;
       setLoadingCategories(true);
       fetchStoreCategories(store, user.uid, searchSeed)
         .then((cats) => {
@@ -870,10 +1044,9 @@ export function ListingWorkflowView({
         .catch((err) => {
           if (runId !== runIdRef.current) return;
           if (catId) setCategories(ensureCategoryInList([], catId, catName));
-          setFeedback({
-            tone: 'error',
-            message: `Failed to load marketplace categories: ${formatErrorMessage(err)}`,
-          });
+          const message = `Failed to load marketplace categories: ${formatErrorMessage(err)}`;
+          setCategoryStatus({ tone: 'error', message });
+          setFeedback({ tone: 'error', message });
         })
         .finally(() => {
           if (runId === runIdRef.current) setLoadingCategories(false);
@@ -885,10 +1058,13 @@ export function ListingWorkflowView({
     applySnapshot(baseSnap);
     const freshMapped = stripInternalAttributes(product.attributes);
     if (baseSnap.brand.trim()) freshMapped.brand = baseSnap.brand.trim();
+    skipNextAttrFetchRef.current = '';
     setMappedAttributes(freshMapped);
     setMappedCategoryId('');
     setMappedCategoryName('');
     setAttributes([]);
+    setCategoryStatus(null);
+    setAttributeStatus(null);
     setUserConfirmed(false);
 
     const pairKey = `${product.id}:${store.id}`;
@@ -902,9 +1078,10 @@ export function ListingWorkflowView({
         title: baseSnap.listingTitle || product.name,
       });
     } else {
-      const runId = ++runIdRef.current;
+      const runId = beginWorkflowRun();
       const searchSeed = (baseSnap.listingTitle || product.name || '').trim().slice(0, 120);
       setCategoryQuery(searchSeed);
+      lastSearchedQueryRef.current = searchSeed;
       setLoadingCategories(true);
       fetchStoreCategories(store, user.uid, searchSeed)
         .then((cats) => {
@@ -913,10 +1090,9 @@ export function ListingWorkflowView({
         })
         .catch((err) => {
           if (runId !== runIdRef.current) return;
-          setFeedback({
-            tone: 'error',
-            message: `Failed to load marketplace categories: ${formatErrorMessage(err)}`,
-          });
+          const message = `Failed to load marketplace categories: ${formatErrorMessage(err)}`;
+          setCategoryStatus({ tone: 'error', message });
+          setFeedback({ tone: 'error', message });
         })
         .finally(() => {
           if (runId === runIdRef.current) setLoadingCategories(false);
@@ -925,7 +1101,7 @@ export function ListingWorkflowView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedProductId, selectedStoreId, hasSelectedProduct, hasSelectedStore, user?.uid, editTrigger]);
 
-  // Fetch category attributes when user manually changes mappedCategoryId (or restores a listing)
+  // Fetch category attributes when restoring an existing listing with a saved category
   useEffect(() => {
     const store = storesRef.current.find((s) => s.id === selectedStoreId) || null;
     if (!user || !store || !mappedCategoryId) {
@@ -941,6 +1117,7 @@ export function ListingWorkflowView({
 
     let cancelled = false;
     setLoadingAttributes(true);
+    setAttributeStatus(null);
     fetchCategoryAttributes(store, user.uid, mappedCategoryId)
       .then((fetched) => {
         if (!cancelled) setAttributes(fetched);
@@ -948,10 +1125,9 @@ export function ListingWorkflowView({
       .catch((err) => {
         if (!cancelled) {
           setAttributes([]);
-          setFeedback({
-            tone: 'error',
-            message: `Failed to load category attributes: ${formatErrorMessage(err)}`,
-          });
+          const message = `Failed to load category attributes: ${formatErrorMessage(err)}`;
+          setAttributeStatus({ tone: 'error', message });
+          setFeedback({ tone: 'error', message });
         }
       })
       .finally(() => {
@@ -1082,49 +1258,144 @@ export function ListingWorkflowView({
     syncHazmatToAttributes(nextValue);
   };
 
+  const handleManualCategoryChange = async (nextIdRaw: string) => {
+    const nextId = String(nextIdRaw || '').trim();
+    const runId = beginWorkflowRun();
+    setCategoryStatus(null);
+    setAttributeStatus(null);
+    setFeedback(null);
+
+    if (!nextId) {
+      skipNextAttrFetchRef.current = '';
+      setMappedCategoryId('');
+      setMappedCategoryName('');
+      setAttributes([]);
+      return;
+    }
+
+    const cat = categories.find((c) => String(c.id) === nextId);
+    const nextName = cat?.name || cat?.path || nextId;
+    if (selectedStore) {
+      skipNextAttrFetchRef.current =
+        String(mappedCategoryIdRef.current) !== nextId ? `${selectedStore.id}:${nextId}` : '';
+    }
+    setMappedCategoryId(nextId);
+    setMappedCategoryName(nextName);
+
+    if (!user || !selectedStore) return;
+
+    await loadAttributesAndAiFill(
+      selectedStore,
+      selectedProduct,
+      nextId,
+      nextName,
+      getCurrentSnapshot(),
+      mappedAttributesRef.current,
+      runId
+    );
+  };
+
   const handleSearchCategories = async (queryOverride?: string) => {
     if (!user || !selectedStore) return;
     const q = (queryOverride !== undefined ? queryOverride : categoryQuery).trim();
-    const runId = ++runIdRef.current;
+    const runId = beginWorkflowRun();
     setLoadingCategories(true);
     setFeedback(null);
+    setCategoryStatus(null);
     try {
       const cats = await fetchStoreCategories(selectedStore, user.uid, q);
       if (runId !== runIdRef.current) return;
+      lastSearchedQueryRef.current = q;
       setCategories(cats);
-      if (mappedCategoryId && !cats.some((c) => c.id === mappedCategoryId)) {
+      setLoadingCategories(false);
+
+      if (cats.length === 0) {
+        if (mappedCategoryId) {
+          skipNextAttrFetchRef.current = '';
+          setMappedCategoryId('');
+          setMappedCategoryName('');
+          setAttributes([]);
+        }
+        const message = `No categories matched "${q}". Try a shorter keyword or leave the search blank.`;
+        setCategoryStatus({ tone: 'info', message });
+        setFeedback({ tone: 'info', message });
+        return;
+      }
+
+      if (cats.length === 1) {
+        const only = cats[0];
+        const onlyId = String(only.id);
+        const onlyName = only.name || only.path || onlyId;
+        skipNextAttrFetchRef.current =
+          String(mappedCategoryIdRef.current) !== onlyId ? `${selectedStore.id}:${onlyId}` : '';
+        setMappedCategoryId(onlyId);
+        setMappedCategoryName(onlyName);
+        setCategoryStatus({
+          tone: 'success',
+          message: `Selected "${only.path || onlyName}" (only matching category).`,
+        });
+        await loadAttributesAndAiFill(
+          selectedStore,
+          selectedProduct,
+          onlyId,
+          onlyName,
+          getCurrentSnapshot(),
+          mappedAttributesRef.current,
+          runId
+        );
+        return;
+      }
+
+      if (mappedCategoryId && !cats.some((c) => String(c.id) === String(mappedCategoryId))) {
+        skipNextAttrFetchRef.current = '';
         setMappedCategoryId('');
         setMappedCategoryName('');
         setAttributes([]);
       }
-      if (cats.length === 0) {
-        setFeedback({
+      if (selectedProduct) {
+        setCategoryStatus({
           tone: 'info',
-          message: `No categories matched "${q}". Try a shorter keyword or leave the search blank.`,
+          message: `Found ${cats.length} matching categories. Select one below or click "AI Pick".`,
         });
       }
     } catch (err) {
       if (runId !== runIdRef.current) return;
-      setFeedback({
-        tone: 'error',
-        message: `Category search failed: ${formatErrorMessage(err)}`,
-      });
+      const message = `Category search failed: ${formatErrorMessage(err)}`;
+      setCategoryStatus({ tone: 'error', message });
+      setFeedback({ tone: 'error', message });
     } finally {
       if (runId === runIdRef.current) setLoadingCategories(false);
     }
   };
 
   const handleAiFillCurrentCategory = async () => {
-    if (!selectedStore || !selectedProduct || !mappedCategoryName) return;
-    const runId = ++runIdRef.current;
+    if (!user || !selectedStore || !selectedProduct || !mappedCategoryId) return;
+    const runId = beginWorkflowRun();
     setFeedback(null);
+    setAttributeStatus(null);
+    const catName =
+      mappedCategoryName ||
+      categories.find((c) => String(c.id) === String(mappedCategoryId))?.name ||
+      mappedCategoryId;
+    if (attributes.length === 0) {
+      await loadAttributesAndAiFill(
+        selectedStore,
+        selectedProduct,
+        mappedCategoryId,
+        catName,
+        getCurrentSnapshot(),
+        mappedAttributesRef.current,
+        runId
+      );
+      return;
+    }
     await runAiFillAttributes(
       selectedStore,
       selectedProduct,
-      mappedCategoryName,
+      catName,
       attributes,
       getCurrentSnapshot(),
-      mappedAttributes,
+      mappedAttributesRef.current,
       runId
     );
   };
@@ -1811,10 +2082,15 @@ export function ListingWorkflowView({
               <select
                 value={selectedProductId}
                 onChange={(e) => {
+                  autoMappedKeyRef.current = '';
+                  skipNextAttrFetchRef.current = '';
+                  userClearedStoreRef.current = false;
                   setSelectedProductId(e.target.value);
                   setActiveEditingListingId(null);
                   setUserConfirmed(false);
                   setFeedback(null);
+                  setCategoryStatus(null);
+                  setAttributeStatus(null);
                   setAiNote('');
                 }}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
@@ -1835,10 +2111,15 @@ export function ListingWorkflowView({
               <select
                 value={selectedStoreId}
                 onChange={(e) => {
+                  autoMappedKeyRef.current = '';
+                  skipNextAttrFetchRef.current = '';
+                  userClearedStoreRef.current = e.target.value === '';
                   setSelectedStoreId(e.target.value);
                   setActiveEditingListingId(null);
                   setUserConfirmed(false);
                   setFeedback(null);
+                  setCategoryStatus(null);
+                  setAttributeStatus(null);
                   setAiNote('');
                 }}
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
@@ -1899,7 +2180,7 @@ export function ListingWorkflowView({
                     type="button"
                     onClick={() => void handleSearchCategories()}
                     disabled={loadingCategories || aiPicking}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer shrink-0"
                   >
                     {loadingCategories ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1908,15 +2189,36 @@ export function ListingWorkflowView({
                     )}
                     <span>Search</span>
                   </button>
+                  {selectedProduct && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const trimmedQuery = categoryQuery.trim();
+                        const reuse =
+                          categories.length > 0 &&
+                          trimmedQuery.length > 0 &&
+                          trimmedQuery === lastSearchedQueryRef.current;
+                        void handleAiPickCategoryAndFill({
+                          title: trimmedQuery || listingTitle || selectedProduct.name,
+                          useExistingCategories: reuse,
+                        });
+                      }}
+                      disabled={loadingCategories || aiPicking || aiFilling || loadingAttributes}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 disabled:opacity-50 cursor-pointer shrink-0 whitespace-nowrap"
+                    >
+                      {aiPicking ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                      <span>{aiPicking ? 'Picking...' : 'AI Pick'}</span>
+                    </button>
+                  )}
                 </div>
 
                 <select
                   value={mappedCategoryId}
-                  onChange={(e) => {
-                    const cat = categories.find((c) => c.id === e.target.value);
-                    setMappedCategoryId(e.target.value);
-                    setMappedCategoryName(cat?.name || '');
-                  }}
+                  onChange={(e) => void handleManualCategoryChange(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                 >
                   <option value="">Select a category...</option>
@@ -1926,6 +2228,27 @@ export function ListingWorkflowView({
                     </option>
                   ))}
                 </select>
+
+                {categoryStatus && (
+                  <div
+                    className={`p-2.5 rounded-lg border text-xs break-words flex items-start gap-2 ${
+                      categoryStatus.tone === 'error'
+                        ? 'bg-red-50 border-red-200 text-red-800'
+                        : categoryStatus.tone === 'success'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-blue-50 border-blue-200 text-blue-800'
+                    }`}
+                  >
+                    {categoryStatus.tone === 'error' ? (
+                      <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                    ) : categoryStatus.tone === 'success' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                    )}
+                    <span>{categoryStatus.message}</span>
+                  </div>
+                )}
               </div>
 
               {/* 4. Listing Details, Pricing & Shipping */}
@@ -2307,9 +2630,13 @@ export function ListingWorkflowView({
                 <div className="flex items-center justify-between gap-2">
                   <div className="text-xs font-medium text-slate-700">
                     5. Marketplace-Specific Attributes
-                    {loadingAttributes && (
+                    {loadingAttributes ? (
                       <span className="ml-2 font-normal text-slate-400">Loading attributes...</span>
-                    )}
+                    ) : aiFilling ? (
+                      <span className="ml-2 font-normal text-indigo-600">
+                        AI choosing & filling attributes...
+                      </span>
+                    ) : null}
                   </div>
                   {selectedProduct && mappedCategoryId && (
                     <button
@@ -2327,6 +2654,34 @@ export function ListingWorkflowView({
                     </button>
                   )}
                 </div>
+
+                {attributeStatus && (
+                  <div
+                    className={`p-2.5 rounded-lg border text-xs break-words flex items-start gap-2 ${
+                      attributeStatus.tone === 'error'
+                        ? 'bg-red-50 border-red-200 text-red-800'
+                        : attributeStatus.tone === 'success'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-blue-50 border-blue-200 text-blue-800'
+                    }`}
+                  >
+                    {attributeStatus.tone === 'error' ? (
+                      <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                    ) : attributeStatus.tone === 'success' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                    )}
+                    <span>{attributeStatus.message}</span>
+                  </div>
+                )}
+
+                {aiFilling && !loadingAttributes && visibleAttributes.length > 0 && (
+                  <div className="p-2.5 rounded-lg border border-indigo-200 bg-indigo-50 text-xs text-indigo-800 flex items-center gap-2">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>AI is selecting the best attribute values for {mappedCategoryName || 'this category'}...</span>
+                  </div>
+                )}
 
                 {!mappedCategoryId ? (
                   <p className="text-xs text-slate-500 py-4 text-center border border-dashed border-slate-200 rounded-lg">

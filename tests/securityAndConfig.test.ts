@@ -27,8 +27,11 @@ import {
   GEMINI_FALLBACK_MODEL,
   GEMINI_PRIMARY_MODEL,
   executeWithGeminiFallback,
+  extractInteractionText,
   getGeminiModelOrder,
+  mapAiAttributeValuesToSpecs,
   resetGeminiModelCooldownsForTesting,
+  resolveSelectedCategoryCandidate,
   safeParseGeminiJson,
 } from '../server/services/geminiService.ts';
 import { formatErrorMessage } from '../src/lib/formatError.ts';
@@ -430,11 +433,59 @@ describe('Frontend API base URL resolution and Gemini JSON parsing', () => {
     assert.throws(() => resolveApiBaseUrl('https://user:pass@api.example.com'));
   });
 
-  it('parses plain and fenced Gemini JSON objects and rejects malformed JSON or arrays', () => {
+  it('parses plain and fenced Gemini JSON objects and rejects empty, malformed JSON, or arrays', () => {
     assert.deepEqual(safeParseGeminiJson<{ title: string }>('{"title":"Mug"}'), { title: 'Mug' });
     assert.deepEqual(safeParseGeminiJson<{ title: string }>('```json\n{"title":"Cup"}\n```'), { title: 'Cup' });
+    assert.throws(() => safeParseGeminiJson(''));
+    assert.throws(() => safeParseGeminiJson('   '));
     assert.throws(() => safeParseGeminiJson('not json'));
     assert.throws(() => safeParseGeminiJson('[1, 2, 3]'));
+  });
+
+  it('extracts interaction text from output_text or model_output steps and resolves categories and attributes flexibly', () => {
+    assert.equal(extractInteractionText({ output_text: '{"ok":true}' }), '{"ok":true}');
+    assert.equal(
+      extractInteractionText({
+        output_text: '',
+        steps: [
+          { type: 'thought', summary: [{ type: 'text', text: 'ignore' }] },
+          { type: 'model_output', content: [{ type: 'text', text: '{"categoryId":"101"}' }] },
+        ],
+      }),
+      '{"categoryId":"101"}'
+    );
+
+    const candidates = [
+      { id: '101', name: 'Wireless Earbuds', path: 'Audio > Headphones > Wireless Earbuds', leaf: true },
+      { id: '102', name: 'Speakers', path: 'Audio > Speakers', leaf: true },
+    ];
+    assert.equal(resolveSelectedCategoryCandidate(candidates, 101)?.id, '101');
+    assert.equal(resolveSelectedCategoryCandidate(candidates, '101 | Audio > Headphones > Wireless Earbuds')?.id, '101');
+    assert.equal(resolveSelectedCategoryCandidate(candidates, 'ID: 102')?.id, '102');
+    assert.equal(resolveSelectedCategoryCandidate(candidates, 'Headphones > Wireless Earbuds')?.id, '101');
+    assert.equal(resolveSelectedCategoryCandidate(candidates, '999999'), null);
+
+    const mapped = mapAiAttributeValuesToSpecs(
+      [
+        { name: 'color_family', label: 'Color Family', required: true, inputType: 'select', options: ['Black', 'White'] },
+        { name: 'warranty_type', label: 'Warranty Type', required: true, inputType: 'select', options: ['Brand Warranty', 'No Warranty'] },
+        { name: 'battery_mah', label: 'Battery Capacity', required: false, inputType: 'number' },
+        { name: 'waterproof', label: 'Waterproof', required: false, inputType: 'boolean' },
+        { name: 'fit_note', label: 'Fit Note', required: false, inputType: 'select', options: ['No Warranty', 'Slim'] },
+      ],
+      [
+        { name: 'Color Family', value: 'black' },
+        { name: 'Warranty_Type', value: 'No Warranty / None' },
+        { name: 'Battery Capacity', value: '5,000 mAh' },
+        { name: 'waterproof', value: 'Yes' },
+        { name: 'fit_note', value: 'N' },
+      ]
+    );
+    assert.equal(mapped.color_family, 'Black');
+    assert.equal(mapped.warranty_type, 'No Warranty');
+    assert.equal(mapped.battery_mah, 5000);
+    assert.equal(mapped.waterproof, true);
+    assert.equal(mapped.fit_note, undefined);
   });
 
   it('routes to gemini-3.5-flash-lite on 429 and auto-resumes gemini-4-hydrogen after cooldown', async () => {
