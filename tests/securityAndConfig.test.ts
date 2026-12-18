@@ -824,7 +824,7 @@ describe('Frontend API base URL resolution and Gemini JSON parsing', () => {
       weight: 0.5,
       dimensions: { length: 10, width: 10, height: 10, unit: 'cm' },
       variants: [],
-      status: 'active',
+      status: 'draft',
       createdAt: '',
       updatedAt: '',
     });
@@ -855,7 +855,7 @@ describe('Frontend API base URL resolution and Gemini JSON parsing', () => {
       weight: 0.5,
       dimensions: { length: 10, width: 10, height: 10, unit: 'cm' },
       variants: [],
-      status: 'active',
+      status: 'draft',
       createdAt: '',
       updatedAt: '',
     });

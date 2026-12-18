@@ -124,7 +124,31 @@ export function markGeminiModelCooldown(
  * `gemini-4-hydrogen` is cooling down — and symmetrically probing `gemini-4-hydrogen`
  * immediately if `gemini-3.5-flash-lite` hits its limit.
  */
+function getPstDayResetTimestamp(now = Date.now()): number {
+  const dateObj = new Date(now);
+  // PST is UTC-8 (or PDT UTC-7; using standard UTC-8 fixed offset for daily quota reset checkpoint at 13:00 PST / 21:00 UTC)
+  const utcYear = dateObj.getUTCFullYear();
+  const utcMonth = dateObj.getUTCMonth();
+  const utcDate = dateObj.getUTCDate();
+
+  // 1:00 PM PST = 21:00 UTC
+  const todayResetUtc = Date.UTC(utcYear, utcMonth, utcDate, 21, 0, 0, 0);
+  if (now < todayResetUtc) {
+    // Reset was yesterday at 21:00 UTC
+    return todayResetUtc - 24 * 60 * 60 * 1000;
+  }
+  return todayResetUtc;
+}
+
+let lastDailyResetCheckMs = 0;
+
 export function getGeminiModelOrder(now = Date.now()): string[] {
+  const latestReset = getPstDayResetTimestamp(now);
+  if (latestReset > lastDailyResetCheckMs) {
+    lastDailyResetCheckMs = now;
+    modelCooldownUntilMs.clear();
+  }
+
   const ready: string[] = [];
   const cooling: Array<{ model: string; until: number; priority: number }> = [];
 
