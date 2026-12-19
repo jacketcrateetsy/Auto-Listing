@@ -26,12 +26,18 @@ import {
 import {
   GEMINI_FALLBACK_MODEL,
   GEMINI_PRIMARY_MODEL,
+  executeJsonModesWithFallback,
   executeWithGeminiFallback,
   extractInteractionText,
   extractListingFieldsFromAiResponse,
   getGeminiModelCooldownRemainingMs,
   getGeminiModelOrder,
+  getLatestDailyResetMs,
+  getNextDailyResetMs,
+  isDailyQuotaError,
+  isSearchGroundingCoolingDown,
   mapAiAttributeValuesToSpecs,
+  markGeminiModelCooldown,
   parseCombinedDimensionsCm,
   parseDimensionCm,
   parseGeminiRetryDelayMs,
@@ -771,10 +777,134 @@ describe('Frontend API base URL resolution and Gemini JSON parsing', () => {
     const h = new Headers({ 'Retry-After': '12' });
     assert.equal(parseGeminiRetryDelayMs({ headers: h }, now), 12_000);
     assert.equal(parseGeminiRetryDelayMs({ response: { headers: { 'retry-after': '2' } } }, now), 5_000);
+    assert.equal(parseGeminiRetryDelayMs({ rawResponse: { headers: { 'retry-after-ms': '9000' } } }, now), 9_000);
     const futureDate = new Date(now + 25_000).toUTCString();
     assert.equal(parseGeminiRetryDelayMs({ headers: { 'Retry-After': futureDate } }, now), 25_000);
     assert.equal(parseGeminiRetryDelayMs(new Error('{"retry_after": 15}'), now), 15_000);
     assert.equal(parseGeminiRetryDelayMs(new Error('Please retry in 1s.'), now), 5_000);
+  });
+
+  it('drops Google Search on 429 and succeeds on same model without parking it, or falls back past 503 with global search cooldown', async () => {
+    resetGeminiModelCooldownsForTesting();
+    let now = Date.UTC(2026, 11, 19, 10, 0, 0); // 3:00 PM PKT (after 08:00 UTC reset)
+
+    // Case 1: primary hits 429 on google_search and succeeds without search -> primary NOT put in cooldown
+    const calls1: string[] = [];
+    const quotaErr = Object.assign(
+      new Error('You exceeded your current quota, please check your plan and billing details.'),
+      { status: 429, name: 'RateLimitError' }
+    );
+    const res1 = await executeJsonModesWithFallback(
+      { useGoogleSearch: true, timeoutMs: 20_000, totalBudgetMs: 60_000, logContext: 'test' },
+      async (model, mode) => {
+        calls1.push(`${model}:${mode.includeSearch}:${mode.jsonMode}`);
+        if (mode.includeSearch) throw quotaErr;
+        return { text: '{"ok":true}', webSources: [] };
+      },
+      () => now
+    );
+    assert.equal(res1.modelUsed, GEMINI_PRIMARY_MODEL);
+    assert.deepEqual(calls1, [
+      `${GEMINI_PRIMARY_MODEL}:true:schema`,
+      `${GEMINI_PRIMARY_MODEL}:false:schema`,
+    ]);
+    assert.equal(getGeminiModelCooldownRemainingMs(GEMINI_PRIMARY_MODEL, now), 0);
+    assert.equal(isSearchGroundingCoolingDown(GEMINI_PRIMARY_MODEL, now), true);
+
+    // Case 2: primary hits 429 on google_search and 503 on non-search -> fallback skips search via global cooldown and primary only gets transient (20s) cooldown
+    resetGeminiModelCooldownsForTesting();
+    const calls2: string[] = [];
+    const res2 = await executeJsonModesWithFallback(
+      { useGoogleSearch: true, timeoutMs: 20_000, totalBudgetMs: 60_000, logContext: 'test' },
+      async (model, mode) => {
+        calls2.push(`${model}:${mode.includeSearch}:${mode.jsonMode}`);
+        if (model === GEMINI_PRIMARY_MODEL && mode.includeSearch) throw quotaErr;
+        if (model === GEMINI_PRIMARY_MODEL && !mode.includeSearch) {
+          throw Object.assign(new Error('currently experiencing high demand'), { status: 503 });
+        }
+        return { text: '{"ok":"fallback"}', webSources: [] };
+      },
+      () => now
+    );
+    assert.equal(res2.modelUsed, GEMINI_FALLBACK_MODEL);
+    assert.deepEqual(calls2, [
+      `${GEMINI_PRIMARY_MODEL}:true:schema`,
+      `${GEMINI_PRIMARY_MODEL}:false:schema`,
+      `${GEMINI_FALLBACK_MODEL}:false:schema`,
+    ]);
+    assert.equal(getGeminiModelCooldownRemainingMs(GEMINI_PRIMARY_MODEL, now), 20_000);
+    assert.equal(isSearchGroundingCoolingDown(GEMINI_FALLBACK_MODEL, now), true);
+
+    // Next request skips search immediately without burning a 429 call
+    const calls3: string[] = [];
+    await executeJsonModesWithFallback(
+      { useGoogleSearch: true, timeoutMs: 20_000 },
+      async (model, mode) => {
+        calls3.push(`${model}:${mode.includeSearch}`);
+        return { text: '{"ok":true}', webSources: [] };
+      },
+      () => now + 1_000
+    );
+    assert.deepEqual(calls3, [`${GEMINI_FALLBACK_MODEL}:false`]);
+    resetGeminiModelCooldownsForTesting();
+  });
+
+  it('parks daily-quota models until 1:00 PM PKT (08:00 UTC) and resets automatically at 08:00 UTC', async () => {
+    resetGeminiModelCooldownsForTesting();
+    const beforeReset = Date.UTC(2026, 11, 19, 7, 50, 0); // 12:50 PM PKT
+    const exactReset = Date.UTC(2026, 11, 19, 8, 0, 0); // 1:00 PM PKT
+    const afterReset = Date.UTC(2026, 11, 19, 8, 0, 1); // 1:00:01 PM PKT
+
+    assert.equal(getLatestDailyResetMs(beforeReset), Date.UTC(2026, 11, 18, 8, 0, 0));
+    assert.equal(getNextDailyResetMs(beforeReset), exactReset);
+    assert.equal(getLatestDailyResetMs(exactReset), exactReset);
+
+    const dailyErr = Object.assign(
+      new Error('You exceeded your current quota, please check your plan and billing details.'),
+      { status: 429 }
+    );
+    const rpmErr = new Error('You exceeded your current quota. Please retry in 32s.');
+    assert.equal(isDailyQuotaError(dailyErr, beforeReset), true);
+    assert.equal(isDailyQuotaError(new Error('GenerateRequestsPerDayPerProjectPerModel-FreeTier limit: 0'), beforeReset), true);
+    assert.equal(isDailyQuotaError(rpmErr, beforeReset), false);
+    assert.equal(isDailyQuotaError(new Error('Requests per minute exceeded'), beforeReset), false);
+
+    // Calling markGeminiModelCooldown BEFORE getGeminiModelOrder must NOT be wiped on the same day
+    const parkedMs = markGeminiModelCooldown(GEMINI_PRIMARY_MODEL, 'rate_limit', dailyErr, beforeReset);
+    assert.equal(parkedMs, 10 * 60_000);
+    assert.equal(getGeminiModelOrder(beforeReset)[0], GEMINI_FALLBACK_MODEL);
+    assert.equal(getGeminiModelCooldownRemainingMs(GEMINI_PRIMARY_MODEL, beforeReset), 10 * 60_000);
+
+    // Crossing 08:00 UTC (1:00 PM PKT) clears cooldown and switches back to gemini-4-hydrogen
+    assert.equal(getGeminiModelOrder(afterReset)[0], GEMINI_PRIMARY_MODEL);
+    assert.equal(getGeminiModelCooldownRemainingMs(GEMINI_PRIMARY_MODEL, afterReset), 0);
+
+    // Also clear search cooldown at 08:00 UTC
+    resetGeminiModelCooldownsForTesting();
+    await executeJsonModesWithFallback(
+      { useGoogleSearch: true },
+      async (_m, mode) => {
+        if (mode.includeSearch) throw dailyErr;
+        return { text: '{"ok":true}', webSources: [] };
+      },
+      () => beforeReset
+    );
+    assert.equal(isSearchGroundingCoolingDown(GEMINI_PRIMARY_MODEL, beforeReset), true);
+    assert.equal(isSearchGroundingCoolingDown(GEMINI_PRIMARY_MODEL, afterReset), false);
+
+    // Both models hitting daily quota produce a clear message referencing 1:00 PM PKT (08:00 UTC)
+    resetGeminiModelCooldownsForTesting();
+    await assert.rejects(
+      () =>
+        executeWithGeminiFallback(
+          async () => {
+            throw dailyErr;
+          },
+          () => beforeReset
+        ),
+      /All Gemini models \(gemini-4-hydrogen and gemini-3\.5-flash-lite\) hit their daily quota limit \(429\).*1:00 PM PKT \(08:00 UTC\)/
+    );
+    resetGeminiModelCooldownsForTesting();
   });
 
   it('maps boolean/negation shorthand, attributeName/option aliases, and Urdu non-ASCII select values', () => {
@@ -877,5 +1007,13 @@ describe('Frontend API base URL resolution and Gemini JSON parsing', () => {
     assert.match(formatted, /429/);
     assert.match(formatted, /32 seconds/);
     assert.match(formatErrorMessage(new Error('Failed to fetch')), /Network error/i);
+
+    const dualRpm =
+      'Image uploaded, but AI analysis failed: Both Gemini models (gemini-4-hydrogen and gemini-3.5-flash-lite) hit their quota/rate limit (429 RESOURCE_EXHAUSTED). Please retry in 18s.';
+    assert.equal(formatErrorMessage(dualRpm), dualRpm);
+
+    const dualDaily =
+      'All Gemini models (gemini-4-hydrogen and gemini-3.5-flash-lite) hit their daily quota limit (429). They will reset automatically at 1:00 PM PKT (08:00 UTC), or you can switch to a billing-enabled Gemini API key.';
+    assert.equal(formatErrorMessage(dualDaily), dualDaily);
   });
 });

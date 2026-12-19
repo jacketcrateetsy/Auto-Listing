@@ -122,6 +122,11 @@ export function formatErrorMessage(err: unknown, fallback = 'An unexpected error
     }
   }
 
+  // Preserve clear, already-formatted multi-model failover quota messages from the backend
+  if (/(?:^|:\s*)(?:both|all)\s+gemini models\b/i.test(trimmed)) {
+    return trimmed;
+  }
+
   // Friendly formatting for raw Gemini/quota messages without JSON wrapper
   if (/you exceeded your current quota/i.test(trimmed) || /resource_exhausted/i.test(trimmed)) {
     const hint = extractRetryHint(trimmed);

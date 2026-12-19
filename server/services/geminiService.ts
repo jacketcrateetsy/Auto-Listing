@@ -27,16 +27,75 @@ const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60_000;
 const MIN_RATE_LIMIT_COOLDOWN_MS = 5_000;
 const MAX_RATE_LIMIT_COOLDOWN_MS = 300_000;
 const TRANSIENT_COOLDOWN_MS = 20_000;
+const SEARCH_DAILY_COOLDOWN_CAP_MS = 30 * 60_000;
+const SEARCH_RPM_COOLDOWN_CAP_MS = 10 * 60_000;
+const GLOBAL_SEARCH_COOLDOWN_KEY = '__global__';
+const DAY_MS = 24 * 60 * 60 * 1000;
+// 08:00 UTC = 1:00 PM PKT (Pakistan Standard Time, UTC+5) = 00:00 PST (UTC-8), matching Gemini's daily free-tier reset.
+export const GEMINI_DAILY_RESET_UTC_HOUR = 8;
 
 const modelCooldownUntilMs = new Map<string, number>();
+const searchCooldownUntilMs = new Map<string, number>();
+let lastDailyResetEpochMs: number | null = null;
+
+export function getLatestDailyResetMs(now = Date.now()): number {
+  const dateObj = new Date(now);
+  const todayResetUtc = Date.UTC(
+    dateObj.getUTCFullYear(),
+    dateObj.getUTCMonth(),
+    dateObj.getUTCDate(),
+    GEMINI_DAILY_RESET_UTC_HOUR,
+    0,
+    0,
+    0
+  );
+  return now < todayResetUtc ? todayResetUtc - DAY_MS : todayResetUtc;
+}
+
+export function getNextDailyResetMs(now = Date.now()): number {
+  return getLatestDailyResetMs(now) + DAY_MS;
+}
+
+function syncDailyReset(now = Date.now()): void {
+  const latestReset = getLatestDailyResetMs(now);
+  if (lastDailyResetEpochMs === null) {
+    lastDailyResetEpochMs = latestReset;
+    return;
+  }
+  if (latestReset > lastDailyResetEpochMs) {
+    const hadCooldowns = modelCooldownUntilMs.size > 0 || searchCooldownUntilMs.size > 0;
+    modelCooldownUntilMs.clear();
+    searchCooldownUntilMs.clear();
+    lastDailyResetEpochMs = latestReset;
+    if (hadCooldowns) {
+      console.info(
+        `[gemini] Daily quota reset reached (1:00 PM PKT / 08:00 UTC); cleared model & search cooldowns and restored ${GEMINI_PRIMARY_MODEL}.`
+      );
+    }
+  }
+}
 
 export function resetGeminiModelCooldownsForTesting(): void {
   modelCooldownUntilMs.clear();
+  searchCooldownUntilMs.clear();
+  lastDailyResetEpochMs = null;
 }
 
 export function getGeminiModelCooldownRemainingMs(model: string, now = Date.now()): number {
+  syncDailyReset(now);
   const until = modelCooldownUntilMs.get(model) ?? 0;
   return until > now ? until - now : 0;
+}
+
+export function isSearchGroundingCoolingDown(model: string, now = Date.now()): boolean {
+  syncDailyReset(now);
+  const globalUntil = searchCooldownUntilMs.get(GLOBAL_SEARCH_COOLDOWN_KEY) ?? 0;
+  if (globalUntil > now) return true;
+  if (globalUntil > 0) searchCooldownUntilMs.delete(GLOBAL_SEARCH_COOLDOWN_KEY);
+  const modelUntil = searchCooldownUntilMs.get(model) ?? 0;
+  if (modelUntil > now) return true;
+  if (modelUntil > 0) searchCooldownUntilMs.delete(model);
+  return false;
 }
 
 function clampRateLimitCooldownMs(ms: number): number {
@@ -44,15 +103,59 @@ function clampRateLimitCooldownMs(ms: number): number {
   return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, Math.ceil(ms)));
 }
 
-function readRetryAfterHeader(headers: unknown): string | null {
+function safeErrorSnippet(value: unknown, maxLen = 600): string {
+  if (typeof value === 'string') return value.slice(0, maxLen);
+  if (value && typeof value === 'object') {
+    try {
+      return JSON.stringify(value).slice(0, maxLen);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function extractErrorText(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err === null || err === undefined) return '';
+  const parts: string[] = [];
+  if (err instanceof Error) {
+    if (err.name) parts.push(err.name);
+    if (err.message) parts.push(err.message);
+  }
+  if (typeof err === 'object') {
+    const obj = err as {
+      message?: unknown;
+      body?: unknown;
+      error?: unknown;
+      cause?: unknown;
+    };
+    if (!(err instanceof Error) && typeof obj.message === 'string') {
+      parts.push(obj.message);
+    }
+    const bodyStr = safeErrorSnippet(obj.body);
+    if (bodyStr) parts.push(bodyStr);
+    const nestedStr = safeErrorSnippet(obj.error);
+    if (nestedStr) parts.push(nestedStr);
+    if (obj.cause instanceof Error && obj.cause.message) {
+      parts.push(obj.cause.message);
+    } else if (typeof obj.cause === 'string') {
+      parts.push(obj.cause.slice(0, 300));
+    }
+  }
+  return parts.join(' ').trim();
+}
+
+function getHeaderValue(headers: unknown, targetName: string): string | null {
   if (!headers || typeof headers !== 'object') return null;
+  const lowerTarget = targetName.toLowerCase();
   if ('get' in headers && typeof (headers as { get: unknown }).get === 'function') {
-    const val = (headers as { get: (name: string) => unknown }).get('retry-after');
+    const val = (headers as { get: (name: string) => unknown }).get(lowerTarget);
     return typeof val === 'string' && val.trim() ? val.trim() : null;
   }
   const record = headers as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (key.toLowerCase() === 'retry-after') {
+    if (key.toLowerCase() === lowerTarget) {
       const val = record[key];
       if (typeof val === 'string' && val.trim()) return val.trim();
       if (typeof val === 'number' && Number.isFinite(val)) return String(val);
@@ -61,23 +164,45 @@ function readRetryAfterHeader(headers: unknown): string | null {
   return null;
 }
 
-export function parseGeminiRetryDelayMs(err: unknown, now = Date.now()): number {
+function parseRetryDelayFromHeaders(headers: unknown, now: number): number | null {
+  const msVal = getHeaderValue(headers, 'retry-after-ms');
+  if (msVal) {
+    const asMs = Number(msVal);
+    if (Number.isFinite(asMs) && asMs > 0) {
+      return clampRateLimitCooldownMs(asMs);
+    }
+  }
+  const headerVal = getHeaderValue(headers, 'retry-after');
+  if (headerVal) {
+    const asSeconds = Number(headerVal);
+    if (Number.isFinite(asSeconds) && asSeconds > 0) {
+      return clampRateLimitCooldownMs(asSeconds * 1000);
+    }
+    const asDate = Date.parse(headerVal);
+    if (Number.isFinite(asDate) && asDate > now) {
+      return clampRateLimitCooldownMs(asDate - now);
+    }
+  }
+  return null;
+}
+
+export function parseExplicitGeminiRetryDelayMs(err: unknown, now = Date.now()): number | null {
   if (err && typeof err === 'object') {
-    const obj = err as { headers?: unknown; response?: { headers?: unknown } };
-    const headerVal = readRetryAfterHeader(obj.headers) ?? readRetryAfterHeader(obj.response?.headers);
-    if (headerVal) {
-      const asSeconds = Number(headerVal);
-      if (Number.isFinite(asSeconds) && asSeconds > 0) {
-        return clampRateLimitCooldownMs(asSeconds * 1000);
-      }
-      const asDate = Date.parse(headerVal);
-      if (Number.isFinite(asDate) && asDate > now) {
-        return clampRateLimitCooldownMs(asDate - now);
-      }
+    const obj = err as {
+      headers?: unknown;
+      response?: { headers?: unknown };
+      rawResponse?: { headers?: unknown };
+    };
+    const fromHeaders =
+      parseRetryDelayFromHeaders(obj.headers, now) ??
+      parseRetryDelayFromHeaders(obj.response?.headers, now) ??
+      parseRetryDelayFromHeaders(obj.rawResponse?.headers, now);
+    if (fromHeaders !== null) {
+      return fromHeaders;
     }
   }
 
-  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const msg = extractErrorText(err);
   const retryInMatch = msg.match(/please retry in\s+([0-9]+(?:\.[0-9]+)?)\s*s/i);
   if (retryInMatch) {
     const ms = Number(retryInMatch[1]) * 1000;
@@ -99,7 +224,45 @@ export function parseGeminiRetryDelayMs(err: unknown, now = Date.now()): number 
       return clampRateLimitCooldownMs(ms);
     }
   }
-  return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+  return null;
+}
+
+export function parseGeminiRetryDelayMs(err: unknown, now = Date.now()): number {
+  return parseExplicitGeminiRetryDelayMs(err, now) ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+}
+
+export function isDailyQuotaError(err: unknown, now = Date.now()): boolean {
+  const text = extractErrorText(err);
+  if (!text) return false;
+  if (/\b(per[_ ]?day|daily|rpd|requests per day)\b|permodelperday|limit:\s*0\b/i.test(text)) {
+    return true;
+  }
+  if (
+    /\b(per[_ ]?minute|rpm|tpm|requests per minute|tokens per minute|per[_ ]?second|rps|qps)\b|perminute/i.test(
+      text
+    )
+  ) {
+    return false;
+  }
+  return /exceeded your current quota/i.test(text) && parseExplicitGeminiRetryDelayMs(err, now) === null;
+}
+
+function markSearchGroundingCooldown(model: string, err: unknown, now = Date.now()): number {
+  syncDailyReset(now);
+  const daily = isDailyQuotaError(err, now);
+  const nextResetMs = getNextDailyResetMs(now);
+  const durationMs = daily
+    ? Math.max(1_000, Math.min(nextResetMs - now, SEARCH_DAILY_COOLDOWN_CAP_MS))
+    : Math.min(parseGeminiRetryDelayMs(err, now), SEARCH_RPM_COOLDOWN_CAP_MS);
+  const until = now + durationMs;
+  searchCooldownUntilMs.set(model, Math.max(searchCooldownUntilMs.get(model) ?? 0, until));
+  if (daily) {
+    searchCooldownUntilMs.set(
+      GLOBAL_SEARCH_COOLDOWN_KEY,
+      Math.max(searchCooldownUntilMs.get(GLOBAL_SEARCH_COOLDOWN_KEY) ?? 0, until)
+    );
+  }
+  return durationMs;
 }
 
 export function markGeminiModelCooldown(
@@ -108,6 +271,12 @@ export function markGeminiModelCooldown(
   err?: unknown,
   now = Date.now()
 ): number {
+  syncDailyReset(now);
+  if (kind === 'rate_limit' && isDailyQuotaError(err, now)) {
+    const nextResetMs = getNextDailyResetMs(now);
+    modelCooldownUntilMs.set(model, nextResetMs);
+    return Math.max(0, nextResetMs - now);
+  }
   const durationMs =
     kind === 'rate_limit'
       ? parseGeminiRetryDelayMs(err, now)
@@ -120,34 +289,13 @@ export function markGeminiModelCooldown(
 
 /**
  * Orders models so `gemini-4-hydrogen` is always attempted first once its cooldown
- * window expires, while automatically routing to `gemini-3.5-flash-lite` whenever
- * `gemini-4-hydrogen` is cooling down — and symmetrically probing `gemini-4-hydrogen`
- * immediately if `gemini-3.5-flash-lite` hits its limit.
+ * window expires (or after the daily 1:00 PM PKT / 08:00 UTC reset), while routing
+ * to `gemini-3.5-flash-lite` whenever `gemini-4-hydrogen` is cooling down — and
+ * symmetrically probing `gemini-4-hydrogen` immediately if `gemini-3.5-flash-lite`
+ * hits its limit.
  */
-function getPstDayResetTimestamp(now = Date.now()): number {
-  const dateObj = new Date(now);
-  // PST is UTC-8 (or PDT UTC-7; using standard UTC-8 fixed offset for daily quota reset checkpoint at 13:00 PST / 21:00 UTC)
-  const utcYear = dateObj.getUTCFullYear();
-  const utcMonth = dateObj.getUTCMonth();
-  const utcDate = dateObj.getUTCDate();
-
-  // 1:00 PM PST = 21:00 UTC
-  const todayResetUtc = Date.UTC(utcYear, utcMonth, utcDate, 21, 0, 0, 0);
-  if (now < todayResetUtc) {
-    // Reset was yesterday at 21:00 UTC
-    return todayResetUtc - 24 * 60 * 60 * 1000;
-  }
-  return todayResetUtc;
-}
-
-let lastDailyResetCheckMs = 0;
-
 export function getGeminiModelOrder(now = Date.now()): string[] {
-  const latestReset = getPstDayResetTimestamp(now);
-  if (latestReset > lastDailyResetCheckMs) {
-    lastDailyResetCheckMs = now;
-    modelCooldownUntilMs.clear();
-  }
+  syncDailyReset(now);
 
   const ready: string[] = [];
   const cooling: Array<{ model: string; until: number; priority: number }> = [];
@@ -246,6 +394,10 @@ function getGeminiClient(): GoogleGenAI {
       headers: {
         'User-Agent': 'aistudio-build',
       },
+      // Disable hidden multi-attempt SDK retries so 429/503 fail fast into our own search-drop & model failover.
+      retryOptions: {
+        attempts: 1,
+      },
     },
   });
 }
@@ -258,8 +410,16 @@ function extractErrorStatus(err: unknown): number {
     statusCode?: unknown;
     error?: { code?: unknown; status?: unknown };
     response?: { status?: unknown };
+    rawResponse?: { status?: unknown };
   };
-  for (const candidate of [obj.status, obj.code, obj.statusCode, obj.error?.code, obj.response?.status]) {
+  for (const candidate of [
+    obj.status,
+    obj.code,
+    obj.statusCode,
+    obj.error?.code,
+    obj.response?.status,
+    obj.rawResponse?.status,
+  ]) {
     if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
       return candidate;
     }
@@ -271,7 +431,7 @@ type GeminiErrorKind = 'auth' | 'rate_limit' | 'transient' | 'not_found' | 'bad_
 
 function classifyGeminiError(err: unknown): GeminiErrorKind {
   const status = extractErrorStatus(err);
-  const lower = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  const lower = extractErrorText(err).toLowerCase();
 
   if (
     status === 401 ||
@@ -288,6 +448,7 @@ function classifyGeminiError(err: unknown): GeminiErrorKind {
     lower.includes('quota') ||
     lower.includes('rate limit') ||
     lower.includes('rate-limit') ||
+    lower.includes('ratelimiterror') ||
     lower.includes('too many requests') ||
     /\b429\b/.test(lower)
   ) {
@@ -299,12 +460,16 @@ function classifyGeminiError(err: unknown): GeminiErrorKind {
     status === 503 ||
     status === 504 ||
     status === 408 ||
+    status === 529 ||
     lower.includes('timed out') ||
     lower.includes('timeout') ||
+    lower.includes('aborted') ||
     lower.includes('unavailable') ||
     lower.includes('overloaded') ||
+    lower.includes('high demand') ||
     lower.includes('deadline') ||
     lower.includes('internal error') ||
+    lower.includes('continuationinterrupted') ||
     lower.includes('fetch failed') ||
     lower.includes('econnreset')
   ) {
@@ -386,9 +551,14 @@ interface JsonInteractionOptions {
   logContext?: string;
 }
 
-interface InteractionMode {
+export interface InteractionMode {
   includeSearch: boolean;
   jsonMode: 'schema' | 'unconstrained' | 'prompt_only';
+}
+
+export interface JsonModeAttemptResult {
+  text: string;
+  webSources: AiWebSource[];
 }
 
 async function runSingleInteraction(
@@ -397,7 +567,7 @@ async function runSingleInteraction(
   opts: JsonInteractionOptions,
   mode: InteractionMode,
   timeoutOverrideMs?: number
-): Promise<{ text: string; webSources: AiWebSource[] }> {
+): Promise<JsonModeAttemptResult> {
   const timeoutMs = timeoutOverrideMs ?? opts.timeoutMs ?? 60_000;
   let inputPayload: string | InteractionInputPart[] = opts.input;
 
@@ -440,9 +610,20 @@ async function runSingleInteraction(
     };
   }
 
+  // @google/genai interactions.create defaults to maxRetries: 4 (5 total attempts with backoff) on 429/5XX.
+  // Explicitly disable per-call retries so we fail fast to non-search and gemini-3.5-flash-lite without burning quota.
+  const requestOptions: Parameters<typeof ai.interactions.create>[1] = {
+    retries: { strategy: 'none' },
+    retry_codes: [],
+    timeout_ms: timeoutMs,
+  };
+
   const interaction = await withTimeout(
-    ai.interactions.create(request as unknown as Parameters<typeof ai.interactions.create>[0]),
-    timeoutMs,
+    ai.interactions.create(
+      request as unknown as Parameters<typeof ai.interactions.create>[0],
+      requestOptions
+    ),
+    timeoutMs + 1_000,
     `Gemini ${model} request`
   );
 
@@ -483,6 +664,7 @@ export async function executeWithGeminiFallback<T>(
   const models = getGeminiModelOrder(nowFn());
   let lastError: unknown;
   let rateLimitedCount = 0;
+  let dailyLimitedCount = 0;
   let shortestCooldownMs = Number.POSITIVE_INFINITY;
 
   for (let idx = 0; idx < models.length; idx++) {
@@ -495,7 +677,7 @@ export async function executeWithGeminiFallback<T>(
     } catch (err: unknown) {
       lastError = err;
       const kind = classifyGeminiError(err);
-      const errMsg = err instanceof Error ? err.message : String(err);
+      const errMsg = extractErrorText(err) || (err instanceof Error ? err.message : String(err));
 
       if (kind === 'auth') {
         throw err instanceof Error ? err : new Error(errMsg);
@@ -503,13 +685,17 @@ export async function executeWithGeminiFallback<T>(
 
       if (kind === 'rate_limit') {
         const now = nowFn();
+        const isDaily = isDailyQuotaError(err, now);
         const cooldownMs = markGeminiModelCooldown(model, 'rate_limit', err, now);
         rateLimitedCount += 1;
+        if (isDaily) dailyLimitedCount += 1;
         if (cooldownMs < shortestCooldownMs) shortestCooldownMs = cooldownMs;
-        const isDaily = /per\s*day|daily/i.test(errMsg);
         const switchHint = nextModel ? `switching to ${nextModel}` : 'no remaining ready model';
+        const resetHint = isDaily
+          ? 'parked until 1:00 PM PKT / 08:00 UTC reset'
+          : `retry check in ${Math.round(cooldownMs / 1000)}s`;
         console.warn(
-          `[gemini] ${model} hit ${isDaily ? 'daily ' : ''}quota/rate limit; ${switchHint} (retry check in ${Math.round(cooldownMs / 1000)}s).`
+          `[gemini] ${model} hit ${isDaily ? 'daily ' : ''}quota/rate limit; ${switchHint} (${resetHint}).`
         );
         continue;
       }
@@ -530,6 +716,11 @@ export async function executeWithGeminiFallback<T>(
   }
 
   if (rateLimitedCount === models.length && models.length > 0) {
+    if (dailyLimitedCount === models.length) {
+      throw new Error(
+        `All Gemini models (${models.join(' and ')}) hit their daily quota limit (429). They will reset automatically at 1:00 PM PKT (08:00 UTC), or you can switch to a billing-enabled Gemini API key.`
+      );
+    }
     const waitSecs = Math.max(
       1,
       Math.ceil(
@@ -544,24 +735,30 @@ export async function executeWithGeminiFallback<T>(
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
-async function runJsonInteractionWithFallback(
-  ai: GoogleGenAI,
-  opts: JsonInteractionOptions
+export async function executeJsonModesWithFallback(
+  opts: Pick<JsonInteractionOptions, 'useGoogleSearch' | 'timeoutMs' | 'totalBudgetMs' | 'logContext'>,
+  runMode: (
+    model: string,
+    mode: InteractionMode,
+    timeoutMs: number
+  ) => Promise<JsonModeAttemptResult>,
+  nowFn: () => number = () => Date.now()
 ): Promise<{ text: string; modelUsed: string; webSources: AiWebSource[] }> {
   const deadlineMs =
     typeof opts.totalBudgetMs === 'number' && opts.totalBudgetMs > 0
-      ? Date.now() + opts.totalBudgetMs
+      ? nowFn() + opts.totalBudgetMs
       : null;
   const ctxTag = opts.logContext || 'json';
 
   const { result, modelUsed } = await executeWithGeminiFallback(async (model) => {
-    const wantsSearch = Boolean(opts.useGoogleSearch);
-    const modes: InteractionMode[] = wantsSearch
+    const searchAllowed = Boolean(opts.useGoogleSearch) && !isSearchGroundingCoolingDown(model, nowFn());
+    const modes: InteractionMode[] = searchAllowed
       ? [
           { includeSearch: true, jsonMode: 'schema' },
           { includeSearch: true, jsonMode: 'prompt_only' },
           { includeSearch: false, jsonMode: 'schema' },
           { includeSearch: false, jsonMode: 'unconstrained' },
+          { includeSearch: false, jsonMode: 'prompt_only' },
         ]
       : [
           { includeSearch: false, jsonMode: 'schema' },
@@ -570,11 +767,25 @@ async function runJsonInteractionWithFallback(
         ];
 
     let lastErr: unknown;
+    let searchQuotaErr: unknown = null;
+    let skipRemainingSearch = false;
+
     for (let i = 0; i < modes.length; i++) {
+      const mode = modes[i];
+      if (mode.includeSearch && skipRemainingSearch) {
+        continue;
+      }
+
       let effectiveTimeoutMs = opts.timeoutMs ?? 60_000;
+      if (mode.includeSearch) {
+        effectiveTimeoutMs = Math.min(effectiveTimeoutMs, 25_000);
+      }
       if (deadlineMs !== null) {
-        const remainingMs = deadlineMs - Date.now();
+        const remainingMs = deadlineMs - nowFn();
         if (remainingMs <= 1_500) {
+          if (searchQuotaErr && lastErr === searchQuotaErr) {
+            throw new Error(`Gemini ${model} request timed out before completing after search grounding limit.`);
+          }
           throw lastErr instanceof Error
             ? lastErr
             : new Error(`Gemini ${model} request timed out before completing.`);
@@ -582,18 +793,60 @@ async function runJsonInteractionWithFallback(
         effectiveTimeoutMs = Math.min(effectiveTimeoutMs, remainingMs);
       }
 
-      const mode = modes[i];
       try {
-        const out = await runSingleInteraction(ai, model, opts, mode, effectiveTimeoutMs);
+        const out = await runMode(model, mode, effectiveTimeoutMs);
         // Ensure the response contains a parseable non-empty JSON object before accepting it.
         parseLooseGeminiJson(out.text);
+        if (!mode.includeSearch && searchQuotaErr) {
+          const searchCooldownMs = markSearchGroundingCooldown(model, searchQuotaErr, nowFn());
+          console.warn(
+            `[gemini:${ctxTag}] ${model} succeeded without Google Search after search grounding hit 429; bypassing search for ${Math.round(searchCooldownMs / 1000)}s.`
+          );
+          searchQuotaErr = null;
+        }
         return out;
       } catch (err) {
         lastErr = err;
         const kind = classifyGeminiError(err);
-        const msg = err instanceof Error ? err.message : '';
+        const msg = extractErrorText(err) || (err instanceof Error ? err.message : '');
         const isParseOrEmpty = msg.includes('invalid JSON') || msg.includes('empty response');
-        // Immediately bubble up auth, quota/rate-limit, not_found, and transient failures so failover runs.
+
+        if (kind === 'auth') {
+          throw err;
+        }
+
+        if (mode.includeSearch) {
+          if (kind === 'rate_limit') {
+            // Google Search grounding has a separate quota from plain model inference.
+            // Drop search and retry the same model before putting the model itself in cooldown.
+            searchQuotaErr = err;
+            skipRemainingSearch = true;
+            console.warn(
+              `[gemini:${ctxTag}] ${model} Google Search grounding hit 429; retrying ${model} without Google Search.`
+            );
+            continue;
+          }
+          if (kind === 'transient') {
+            skipRemainingSearch = true;
+            const remainingMs = deadlineMs !== null ? deadlineMs - nowFn() : Number.POSITIVE_INFINITY;
+            if (remainingMs > 8_000) {
+              console.warn(
+                `[gemini:${ctxTag}] ${model} Google Search grounding failed (${msg.slice(0, 140)}); retrying ${model} without Google Search.`
+              );
+              continue;
+            }
+            throw err;
+          }
+        } else if (searchQuotaErr && kind !== 'rate_limit') {
+          // Non-search failed for a non-quota reason (e.g. 503 high demand), confirming the 429 belonged to search grounding.
+          const searchCooldownMs = markSearchGroundingCooldown(model, searchQuotaErr, nowFn());
+          console.warn(
+            `[gemini:${ctxTag}] ${model} non-search attempt failed with ${kind} (not 429) after search grounding 429; bypassing search for ${Math.round(searchCooldownMs / 1000)}s.`
+          );
+          searchQuotaErr = null;
+        }
+
+        // Bubble up quota/rate-limit, not_found, and transient failures so model failover runs immediately.
         if (kind !== 'bad_request' && !isParseOrEmpty) {
           throw err;
         }
@@ -606,9 +859,24 @@ async function runJsonInteractionWithFallback(
       }
     }
     throw lastErr instanceof Error ? lastErr : new Error('AI request failed.');
-  });
+  }, nowFn);
 
   return { ...result, modelUsed };
+}
+
+async function runJsonInteractionWithFallback(
+  ai: GoogleGenAI,
+  opts: JsonInteractionOptions
+): Promise<{ text: string; modelUsed: string; webSources: AiWebSource[] }> {
+  return executeJsonModesWithFallback(
+    {
+      useGoogleSearch: opts.useGoogleSearch,
+      timeoutMs: opts.timeoutMs,
+      totalBudgetMs: opts.totalBudgetMs,
+      logContext: opts.logContext,
+    },
+    (model, mode, timeoutMs) => runSingleInteraction(ai, model, opts, mode, timeoutMs)
+  );
 }
 
 async function loadImageInputParts(
@@ -1216,8 +1484,10 @@ export async function analyzeProductImagesWithGemini(params: {
     systemInstruction: SYSTEM_INSTRUCTION,
     schema,
     useGoogleSearch: true,
-    timeoutMs: 65_000,
+    timeoutMs: 30_000,
+    totalBudgetMs: 75_000,
     thinkingLevel: 'low',
+    logContext: 'analyze-product',
   });
 
   const parsed = parseLooseGeminiJson<
@@ -1460,8 +1730,10 @@ export async function selectBestMarketplaceCategoryWithGemini(params: {
       'You are an e-commerce taxonomy classifier. Pick the single most relevant category ID verbatim from the supplied list.',
     schema,
     useGoogleSearch: false,
-    timeoutMs: 35_000,
+    timeoutMs: 20_000,
+    totalBudgetMs: 45_000,
     thinkingLevel: 'low',
+    logContext: 'select-category',
   });
 
   const parsed = parseLooseGeminiJson<{ categoryId?: string | number; reason?: string }>(text);
@@ -2433,8 +2705,10 @@ export async function refineUserSuggestionsWithGemini(params: {
     systemInstruction: SYSTEM_INSTRUCTION,
     schema,
     useGoogleSearch: true,
-    timeoutMs: 65_000,
+    timeoutMs: 30_000,
+    totalBudgetMs: 75_000,
     thinkingLevel: 'low',
+    logContext: 'refine-suggestions',
   });
 
   const parsed = parseLooseGeminiJson<
